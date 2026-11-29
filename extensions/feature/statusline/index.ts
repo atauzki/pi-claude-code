@@ -137,10 +137,15 @@ export default function registerStatusline(pi: ExtensionAPI): void {
 		},
 	});
 
-	let stopPoller: GitPoller | null = null;
+	let startGitTimer: ReturnType<typeof setImmediate> | null = null;
+	let gitPoller: GitPoller | null = null;
 	let unsubscribeBranch: (() => void) | null = null;
-	// 当前会话的 poller（工具结束事件驱动刷新用；session 切换时更新）。
-	let activePoller: GitPoller | null = null;
+	const stopGitRefresh = () => {
+		if (startGitTimer !== null) clearImmediate(startGitTimer);
+		startGitTimer = null;
+		gitPoller?.();
+		gitPoller = null;
+	};
 
 	// 运行中 run 的计时：agent_start 起算，agent_settled 停；footer 每秒重绘一次。
 	// agent_end 之后仍可能有重试/恢复/排队续跑，因此不能在 turn_end / agent_end 停表。
@@ -251,7 +256,7 @@ export default function registerStatusline(pi: ExtensionAPI): void {
 	// 工具落定即刷 git 段（忙则丢弃，下拍补上；空闲 3s 拍不受影响）。
 	pi.on("tool_execution_end", async () => {
 		try {
-			activePoller?.refreshIfIdle();
+			gitPoller?.refreshIfIdle();
 		} catch {
 			// ignore
 		}
@@ -274,7 +279,8 @@ export default function registerStatusline(pi: ExtensionAPI): void {
 	pi.on("agent_end", invalidateContextUsage);
 	pi.on("turn_end", invalidateContextUsage);
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", (_event, ctx) => {
+		stopGitRefresh();
 		if (ctx?.mode !== "tui" || !ctx?.hasUI) return;
 		// 配置在这里读一次；之后只由命令写入或文件监听更新，渲染路径不碰文件。
 		renderConfig = readStatuslineConfig();
@@ -298,41 +304,7 @@ export default function registerStatusline(pi: ExtensionAPI): void {
 				// ignore
 			}
 		};
-		rerenderCurrent = rerender;
 		startConfigWatch();
-
-		// git 快照：立即采一次 + 后台轮询。gitPolling 档位：
-		// - `full`（默认）：porcelain+diff 完整快照
-		// - `branch`：只读分支名，轻量进程（Windows 多 worktree 友好）
-		// - `off`：不装轮询，git 段定格在启动快照
-		const gitMode = renderConfig.gitPolling;
-		const collect = gitMode === "branch" ? collectGitBranchOnly : collectGitStatus;
-		try {
-			git = await collect(ctx.cwd);
-		} catch {
-			// keep empty snapshot
-		}
-		stopPoller?.();
-		if (gitMode !== "off") {
-			stopPoller = startGitPoller(
-				ctx.cwd,
-				(snapshot) => {
-					git = snapshot;
-					rerender();
-				},
-				undefined,
-				// 嵌入式会话 dispose 不发 session_shutdown：读一次 ctx 探活，
-				// 失效即停表，避免拿旧 cwd 每 3s 起 git 进程（cc-my-pi #4）。
-				() => {
-					void ctx.mode;
-					return true;
-				},
-				collect,
-			);
-		} else {
-			stopPoller = null;
-		}
-		activePoller = stopPoller;
 
 		// 扩展/mcp 计数：复用 loaded-stats 单例，无额外扫描。
 		collectLoadedStats(ctx.cwd, resolveAgentDir(), hasMcpAdapter(pi)).then(
@@ -348,6 +320,7 @@ export default function registerStatusline(pi: ExtensionAPI): void {
 
 		ctx.ui.setFooter((tui, theme: Theme, footerData) => {
 			requestRender = () => tui.requestRender();
+			rerenderCurrent = rerender;
 			unsubscribeBranch?.();
 			try {
 				unsubscribeBranch = footerData.onBranchChange(() => rerender());
@@ -360,7 +333,10 @@ export default function registerStatusline(pi: ExtensionAPI): void {
 					unsubscribeBranch?.();
 					unsubscribeBranch = null;
 					requestRender = null;
-					rerenderCurrent = null;
+					if (rerenderCurrent === rerender) {
+						rerenderCurrent = null;
+						stopGitRefresh();
+					}
 				},
 				render(width: number) {
 					const paint = (color: Parameters<Theme["fg"]>[0], text: string) => {
@@ -487,12 +463,34 @@ export default function registerStatusline(pi: ExtensionAPI): void {
 				},
 			};
 		});
+
+		// 先挂上 footer，下一拍由轮询器完成首次采集，启动和切换都无需等 Git。
+		const cwd = ctx.cwd;
+		const gitMode = renderConfig.gitPolling;
+		const collect = gitMode === "branch" ? collectGitBranchOnly : collectGitStatus;
+		startGitTimer = setImmediate(() => {
+			startGitTimer = null;
+			gitPoller = startGitPoller(
+				cwd,
+				(snapshot) => {
+					git = snapshot;
+					rerender();
+				},
+				undefined,
+				// 嵌入式会话可能不发 session_shutdown，ctx 失效后停表。
+				() => {
+					void ctx.mode;
+					return true;
+				},
+				collect,
+				{ once: gitMode === "off" },
+			);
+		});
+		startGitTimer.unref?.();
 	});
 
 	pi.on("session_shutdown", async () => {
-		stopPoller?.();
-		stopPoller = null;
-		activePoller = null;
+		stopGitRefresh();
 		unsubscribeBranch?.();
 		unsubscribeBranch = null;
 		rerenderCurrent = null;

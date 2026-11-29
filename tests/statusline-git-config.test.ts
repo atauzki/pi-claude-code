@@ -11,6 +11,7 @@ import {
 import {
 	collectGitBranchOnly,
 	collectGitStatus,
+	EMPTY_GIT_SNAPSHOT,
 	type GitSnapshot,
 	parsePorcelainFiles,
 	parsePorcelainHead,
@@ -238,6 +239,68 @@ test("git poller: ctx 失效（嵌入式会话 dispose）后安静停表", async
 	} finally {
 		stop();
 	}
+});
+
+test("git poller: one-shot mode publishes once and ignores refresh requests", async () => {
+	let resolveSnapshot!: (value: GitSnapshot) => void;
+	const snapshot = new Promise<GitSnapshot>((resolve) => {
+		resolveSnapshot = resolve;
+	});
+	let calls = 0;
+	const seen: GitSnapshot[] = [];
+	const stop = startGitPoller(
+		".",
+		(value) => seen.push(value),
+		1,
+		undefined,
+		() => {
+			calls++;
+			return snapshot;
+		},
+		{ once: true },
+	);
+	try {
+		stop.refresh();
+		stop.refreshIfIdle();
+		assert.equal(calls, 1);
+		assert.equal(seen.length, 0);
+		resolveSnapshot({ ...EMPTY_GIT_SNAPSHOT, branch: "main" });
+		await new Promise((resolve) => setImmediate(resolve));
+		stop.refresh();
+		stop.refreshIfIdle();
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		assert.equal(calls, 1);
+		assert.deepEqual(
+			seen.map((value) => value.branch),
+			["main"],
+		);
+	} finally {
+		stop();
+	}
+});
+
+test("git poller: stop aborts a pending collection and drops its result", async () => {
+	let publish!: (value: GitSnapshot) => void;
+	const promise = new Promise<GitSnapshot>((resolve) => {
+		publish = resolve;
+	});
+	let signal: AbortSignal | undefined;
+	const seen: GitSnapshot[] = [];
+	const stop = startGitPoller(
+		".",
+		(value) => seen.push(value),
+		1,
+		undefined,
+		(_cwd, request) => {
+			signal = request;
+			return promise;
+		},
+	);
+	stop();
+	assert.equal(signal?.aborted, true);
+	publish({ ...EMPTY_GIT_SNAPSHOT, branch: "old" });
+	await new Promise((done) => setImmediate(done));
+	assert.deepEqual(seen, []);
 });
 
 test("parsePrNumber: gh 输出转 PR 号", () => {

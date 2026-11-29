@@ -106,9 +106,9 @@ export function parseWorktree(gitDir: string): string | null {
 	return name || null;
 }
 
-async function runGit(cwd: string, args: string[]): Promise<string | null> {
+async function runGit(cwd: string, args: string[], signal?: AbortSignal): Promise<string | null> {
 	try {
-		const { stdout } = await execFileAsync("git", args, { cwd, timeout: 3000 });
+		const { stdout } = await execFileAsync("git", args, { cwd, timeout: 3000, signal });
 		return stdout;
 	} catch {
 		return null;
@@ -121,22 +121,24 @@ async function runGit(cwd: string, args: string[]): Promise<string | null> {
  * （pi-powerline-footer `"polling": "branch"` 同口径，其 issue #57 来源）。
  * 非仓库 / 游离 HEAD 返回空快照。
  */
-export async function collectGitBranchOnly(cwd: string): Promise<GitSnapshot> {
-	const branch = await runGit(cwd, ["branch", "--show-current"]);
+export async function collectGitBranchOnly(
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<GitSnapshot> {
+	const branch = await runGit(cwd, ["branch", "--show-current"], signal);
 	const name = branch?.trim();
 	if (!name) return { ...EMPTY_GIT_SNAPSHOT };
 	return { ...EMPTY_GIT_SNAPSHOT, branch: name };
 }
 
 /** 全量采集一次；任何失败返回空快照（非仓库），永不抛。 */
-export async function collectGitStatus(cwd: string): Promise<GitSnapshot> {
+export async function collectGitStatus(cwd: string, signal?: AbortSignal): Promise<GitSnapshot> {
 	const [porcelain, shortstat, gitDir] = await Promise.all([
-		// `-uno`（normal）：未跟踪目录折叠为单行，比 `all` 递归扫描便宜一个量级；
-		// 状态栏只用脏否（changedFiles > 0），计数口径差异无影响。
-		runGit(cwd, ["status", "--porcelain=v1", "--branch", "--untracked-files=normal"]),
+		// `normal`：未跟踪目录折叠为单行，状态栏只用 changedFiles > 0。
+		runGit(cwd, ["status", "--porcelain=v1", "--branch", "--untracked-files=normal"], signal),
 		// 对 HEAD（含 staged）：`git add` 后数字不归零，避免"明明改了却显示 ok"。
-		runGit(cwd, ["diff", "HEAD", "--shortstat"]),
-		runGit(cwd, ["rev-parse", "--git-dir"]),
+		runGit(cwd, ["diff", "HEAD", "--shortstat"], signal),
+		runGit(cwd, ["rev-parse", "--git-dir"], signal),
 	]);
 	if (porcelain === null) return { ...EMPTY_GIT_SNAPSHOT };
 	const lines = porcelain.split("\n");
@@ -188,8 +190,10 @@ export function startGitPoller(
 	 */
 	isAlive?: () => boolean,
 	/** 轻量档：只读分支名；缺省走全量 porcelain+diff。 */
-	collect: (cwd: string) => Promise<GitSnapshot> = collectGitStatus,
+	collect: (cwd: string, signal?: AbortSignal) => Promise<GitSnapshot> = collectGitStatus,
+	{ once = false }: { once?: boolean } = {},
 ): GitPoller {
+	const controller = new AbortController();
 	let stopped = false;
 	let inFlight = false;
 	let timer: ReturnType<typeof setTimeout> | null = null;
@@ -206,7 +210,7 @@ export function startGitPoller(
 	};
 
 	const schedule = () => {
-		if (stopped) return;
+		if (stopped || once || timer !== null) return;
 		timer = setTimeout(() => void tick(), delay);
 		(timer as unknown as { unref?: () => void }).unref?.();
 	};
@@ -225,7 +229,7 @@ export function startGitPoller(
 		}
 		inFlight = true;
 		try {
-			const snapshot = await collect(cwd);
+			const snapshot = await collect(cwd, controller.signal);
 			if (stopped) return;
 			if (!probeAlive()) {
 				stopped = true;
@@ -244,6 +248,8 @@ export function startGitPoller(
 					// ignore listener errors
 				}
 			}
+		} catch {
+			delay = Math.min(MAX_GIT_POLL_INTERVAL_MS, Math.max(intervalMs, delay * 2));
 		} finally {
 			inFlight = false;
 		}
@@ -255,10 +261,11 @@ export function startGitPoller(
 		stopped = true;
 		if (timer) clearTimeout(timer);
 		timer = null;
+		controller.abort();
 	};
 	/** 有待执行的定时拍则提前到现在（采集中时 tick 内部顺延，不丢弃）。 */
 	const refresh = () => {
-		if (stopped) return;
+		if (stopped || once) return;
 		if (timer) {
 			clearTimeout(timer);
 			timer = null;
