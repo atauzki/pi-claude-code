@@ -15,20 +15,21 @@ export function sanitizeToolResultText(value: string, maxChars?: number): string
 		typeof maxChars === "number" && maxChars >= 0 && value.length > maxChars
 			? value.slice(0, maxChars)
 			: value;
-	return (
-		source
-			.replace(UNSAFE_TERMINAL_ESCAPE, "")
-			.replace(/\x1B/g, "")
-			.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, "")
-			.replace(/\r\n/g, "\n")
-			// \r 进度帧折叠：同一物理行被反复覆写时只留最后一帧——终端回放的
-			// 视觉结果本就只有末帧，npm/pip 安装条不再刷屏（思想重写自 pix-pretty）。
-			.replace(/[^\n]*\r[^\n]*/g, (run) => {
-				const frames = run.split("\r");
-				for (let i = frames.length - 1; i >= 0; i--) {
-					if (frames[i]) return frames[i]!;
-				}
-				return "";
-			})
-	);
+	const clean = source
+		.replace(UNSAFE_TERMINAL_ESCAPE, "")
+		.replace(/\x1B/g, "")
+		.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F-\x9F]/g, "")
+		.replace(/\r\n/g, "\n");
+	if (!clean.includes("\r")) return clean;
+
+	// 逐行折叠进度帧，保留最后一个非空帧。无回车的长行只检查一次，
+	// 避免未锚定的正则从每个字符开始重新扫描同一行。
+	const lines = clean.split("\n");
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		if (!line.includes("\r")) continue;
+		const frames = line.split("\r");
+		lines[i] = frames.findLast((frame) => frame !== "") ?? "";
+	}
+	return lines.join("\n");
 }

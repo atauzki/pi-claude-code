@@ -117,6 +117,16 @@ test("carriage-return progress frames collapse to the final frame", () => {
 	assert.equal(sanitizeToolResultText("a\rb\nc\r"), "b\nc");
 });
 
+test("tool output preserves long lines and folds only carriage-return progress frames", () => {
+	const longLine = "文".repeat(16_384);
+	assert.equal(sanitizeToolResultText(longLine), longLine);
+	assert.equal(sanitizeToolResultText(`${longLine}\nold\rnew\r\r\n`), `${longLine}\nnew\n`);
+	assert.equal(
+		sanitizeToolResultText(`${longLine}\nold\rnew`, longLine.length + 5),
+		`${longLine}\nold`,
+	);
+});
+
 test("Shiki failures degrade without caching, retry, and oversized blocks are skipped", async () => {
 	let attempts = 0;
 	const cache = new ShikiHighlightCache(async () => async (code) => {
