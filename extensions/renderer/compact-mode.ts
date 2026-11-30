@@ -63,6 +63,7 @@ import {
 	patchRegistry,
 	TOOL_GROUPING_PARENT_KEY,
 } from "../utils/patch-keys.ts";
+import { syncDottedAssistant } from "./assistant-paragraphs.ts";
 import { compactRoundCard } from "./compact-card.ts";
 import {
 	appendStopStatus,
@@ -348,7 +349,10 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			return patch.assistantNative.call(component, message, isStreaming);
 		self[ASSISTANT_REENTRY_KEY] = patch;
 		try {
-			return patch.assistantOriginal.call(component, message, isStreaming);
+			const result = patch.assistantOriginal.call(component, message, isStreaming);
+			// 工具挂载、进度和收尾都可能直接重建回合，跳过外层的正文打点补丁。
+			if (patch.active && config.mode === "compact") syncDottedAssistant(component);
+			return result;
 		} finally {
 			delete self[ASSISTANT_REENTRY_KEY];
 		}

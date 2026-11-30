@@ -7,6 +7,7 @@
  *
  * 挂载在 compact-mode 之外层包裹 AssistantMessageComponent.updateContent：
  * 原生重建子节点后，把非斜体 Markdown 文本块换成 DottedParagraph。
+ * compact 在工具事件里重建正文时也调用同一个同步函数。
  * mode=off 时反向还原；compact 摘要行非 Markdown 子节点，不受影响。
  */
 import { AssistantMessageComponent } from "@earendil-works/pi-coding-agent";
@@ -184,11 +185,7 @@ function resyncAssistantComponent(component: any): void {
 	if (!hostTheme) return;
 	for (let i = container.children.length - 1; i >= 0; i--) {
 		const child = container.children[i];
-		if (isDottedParagraph(child)) {
-			child.invalidate();
-			continue;
-		}
-		if (!isMarkdownTextBlock(child)) continue;
+		if (isDottedParagraph(child) || !isMarkdownTextBlock(child)) continue;
 		const text = (child as any).text;
 		if (typeof text !== "string" || !text) continue;
 		// 斜体 Markdown = thinking 块：保持 Pi 原生，不打点。
@@ -205,30 +202,42 @@ function resyncAssistantComponent(component: any): void {
 	}
 }
 
+type DottedParagraphPatch = { sync(component: unknown): void; dispose(): void };
+
+/** compact 回合也会绕过 updateContent 外层，直接重建成员消息的正文。 */
+export function syncDottedAssistant(component: unknown): void {
+	patchRegistry.get<DottedParagraphPatch>(ASSISTANT_DOTTED_PATCH)?.sync(component);
+}
+
 /**
  * 包在 compact-mode 之外层：先走下游 updateContent（compact/原生），
  * 再把文本 Markdown 子节点换成打点段落。compact 摘要行非 Markdown，
  * 天然不受影响；thinking 斜体块跳过。
  */
 export function installDottedParagraphs(): () => void {
-	const previous = patchRegistry.get<{ dispose: () => void }>(ASSISTANT_DOTTED_PATCH);
-	if (previous) previous.dispose();
+	patchRegistry.get<DottedParagraphPatch>(ASSISTANT_DOTTED_PATCH)?.dispose();
 	const prototype = getAssistantMessagePrototype();
 	if (!prototype) return () => {};
 	const downstream = prototype.updateContent;
-	const patch: { active: boolean; dispose: () => void } = {
-		active: true,
-		dispose: () => {},
-	};
-	const installed = function (this: any, message: any, isStreaming?: boolean) {
-		const result = downstream.call(this, message, isStreaming);
-		if (patch.active) {
+	let active = true;
+	const patch: DottedParagraphPatch = {
+		sync(component) {
+			if (!active) return;
 			try {
-				resyncAssistantComponent(this);
+				resyncAssistantComponent(component);
 			} catch {
 				// 同步失败保留下游渲染结果
 			}
-		}
+		},
+		dispose() {
+			active = false;
+			if (prototype.updateContent === installed) prototype.updateContent = downstream;
+			patchRegistry.dispose(ASSISTANT_DOTTED_PATCH, patch);
+		},
+	};
+	const installed = function (this: any, message: any, isStreaming?: boolean) {
+		const result = downstream.call(this, message, isStreaming);
+		patch.sync(this);
 		return result;
 	};
 	prototype.updateContent = installed;
@@ -237,11 +246,6 @@ export function installDottedParagraphs(): () => void {
 	(installed as any)[PROTOTYPE_ORIGINAL_KEY] =
 		(downstream as any)?.[PROTOTYPE_ORIGINAL_KEY] ?? downstream;
 	(installed as any)[PATCH_NAME_KEY] = "dotted";
-	patch.dispose = () => {
-		patch.active = false;
-		if (prototype.updateContent === installed) prototype.updateContent = downstream;
-		patchRegistry.dispose(ASSISTANT_DOTTED_PATCH, patch);
-	};
 	patchRegistry.install(ASSISTANT_DOTTED_PATCH, patch);
 	return patch.dispose;
 }

@@ -33,6 +33,7 @@ import {
 	registerAgentTitles,
 	resolveAgentTitle,
 } from "../extensions/feature/reference/agent-titles.ts";
+import { installDottedParagraphs } from "../extensions/renderer/assistant-paragraphs.ts";
 import {
 	buildMessageSummary,
 	installCompactMode,
@@ -1409,6 +1410,40 @@ test("compact live: 同一 turn 的后续消息并入上一回合，摘要只累
 		if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previousDir;
 		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("首轮派发工具时，compact 来回刷新仍保留助手正文首行圆点", () => {
+	const { restore } = installHooks();
+	const disposeDotted = installDottedParagraphs();
+	try {
+		const message = {
+			role: "assistant",
+			timestamp: 1,
+			content: [
+				{ type: "text", text: "我先看看\n接着处理" },
+				{ type: "toolCall", id: "first-bash", name: "bash", arguments: { command: "pwd" } },
+			],
+		} as AssistantMessage;
+		const assistant = new AssistantMessageComponent(undefined, true);
+		const checkBody = (phase: string) =>
+			assert.deepEqual(renderText(assistant).slice(0, 2), ["● 我先看看", "接着处理"], phase);
+
+		assistant.updateContent(message, true);
+		checkBody("助手声明工具");
+		const bash = tool("bash", "first-bash", { command: "pwd" });
+		checkBody("工具卡挂载");
+		assistant.updateContent(message, false);
+		checkBody("助手流式消息收尾");
+		bash.markExecutionStarted();
+		checkBody("工具开始执行");
+		bash.updateResult({ content: [{ type: "text", text: "working" }] }, true);
+		checkBody("工具输出更新");
+		bash.updateResult({ content: [{ type: "text", text: "done" }] }, false);
+		checkBody("工具执行完毕");
+	} finally {
+		disposeDotted();
+		restore();
 	}
 });
 
