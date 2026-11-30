@@ -17,6 +17,7 @@ import {
 	isCompactAssistantComponent,
 	markCompactRoundToolExpanded,
 	setHoveredCompactAssistant,
+	withToolAppearanceRefresh,
 } from "../compact-mode.ts";
 import { isRichDiffComponent } from "../tool/diff/diff-renderer.ts";
 import { ToolGroupComponent } from "../tool/grouping.ts";
@@ -1337,7 +1338,9 @@ export function installToolMouseInteraction(
 function refreshToolRendererComponents(tui: any): void {
 	const tools: any[] = [];
 	collectToolComponents(tui, tools);
-	for (const tool of tools) tool.invalidate?.();
+	withToolAppearanceRefresh(() => {
+		for (const tool of tools) tool.invalidate?.();
+	});
 }
 
 export function scheduleSessionRender(refresh?: () => void): void {

@@ -47,6 +47,7 @@ import {
 import { installDefaultMode } from "../extensions/renderer/default-mode.ts";
 import claudeCodeStyleExtension from "../extensions/renderer/index.ts";
 import { setHoveredToolCallId } from "../extensions/renderer/mouse/hover.ts";
+import { scheduleSessionRender } from "../extensions/renderer/mouse/interaction.ts";
 import { componentAtLocalRow } from "../extensions/renderer/mouse/layout.ts";
 import { setToolMouseTui } from "../extensions/renderer/mouse/scroll.ts";
 import { WriteExecutionMetadataStore } from "../extensions/renderer/tool/diff/write-execution.ts";
@@ -1548,6 +1549,14 @@ test("compact 尾行：摘要行挂 transcript 容器回合末尾，新工具追
 		grep.updateDisplay?.();
 		assert.equal(chat.children.at(-1), tail, "尾行应归位到新工具之后");
 
+		const probe = {
+			render: () => [],
+			invalidate: () => assert.equal(chat.children.at(-1), tail, "live 归位须在容器遍历中可见"),
+		};
+		chat.addChild(probe);
+		chat.invalidate();
+		chat.removeChild(probe);
+
 		// 收尾：尾行原地翻成 Ran for，停在收尾回合与下一条消息之间。
 		const finalMessage = {
 			role: "assistant",
@@ -1848,6 +1857,367 @@ test("compact：同一 turn 内先出正文再出 toolCall，不拆出第二条�
 		setToolMouseTui(null);
 		restore();
 	}
+});
+
+test("compact replay：每条历史正文只生成一次，每个收尾回合只统计一次", (t) => {
+	const downstream = t.mock.method(AssistantMessageComponent.prototype, "updateContent");
+	const previousMode = config.mode;
+	config.mode = "off";
+	const queries: number[] = [];
+	const hooks = installCompactMode({
+		isIdle: () => true,
+		writeMetadata: new WriteExecutionMetadataStore(),
+		query: {
+			getMessageThinkingDurationMs(timestamp) {
+				queries.push(timestamp);
+				return 1234;
+			},
+		},
+	});
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		const members = [];
+		for (let i = 0; i < 12; i++) {
+			// 中间的 abort 自身就应切段；用户边界留给既有尾行测试覆盖。
+			const member = new AssistantMessageComponent(undefined, true);
+			chat.addChild(member);
+			members.push(member);
+			member.updateContent({
+				role: "assistant",
+				timestamp: i < 6 ? 1 : 2,
+				stopReason: i === 5 ? "aborted" : "toolUse",
+				content: [
+					{ type: "text", text: `body ${i}` },
+					{ type: "toolCall", id: String(i), name: "bash", arguments: {} },
+				],
+			} as any);
+			chat.addChild(tool("bash", String(i)));
+		}
+		config.mode = "compact";
+		downstream.mock.resetCalls();
+		hooks.refresh();
+		assert.deepEqual(
+			downstream.mock.calls.map((call) => call.this),
+			members,
+		);
+		assert.deepEqual(queries, [1, 2]);
+		const lines = renderText(chat);
+		assert.equal(lines.filter((line) => /Ran for .*bash×6/.test(line)).length, 2);
+		assert.equal(lines.filter((line) => line === "Operation aborted").length, 1);
+		assert.deepEqual(queries, [1, 2], "绘制已收尾的摘要不重复统计");
+	} finally {
+		config.mode = previousMode;
+		setToolMouseTui(null);
+		hooks.shutdown();
+	}
+});
+
+test("compact live：成员按通知重建，工具更新复用正文，原地修改与样式失效可见", (t) => {
+	const downstream = t.mock.method(AssistantMessageComponent.prototype, "updateContent");
+	const { hooks, restore } = installHooks();
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	const built = () => downstream.mock.calls.map((call) => call.this);
+	try {
+		const first = new AssistantMessageComponent(undefined, true) as any;
+		const next = new AssistantMessageComponent(undefined, true) as any;
+		chat.addChild(first);
+		first.updateContent(toolCallMessage(1));
+		const text = { type: "text", text: "alpha" };
+		const message = {
+			role: "assistant",
+			content: [text, { type: "toolCall", id: "slot", name: "bash", arguments: {} }],
+		};
+		chat.addChild(next);
+		downstream.mock.resetCalls();
+		next.updateContent(message, true);
+		const slot = tool("bash", "slot", { command: "updated-tool" });
+		slot.updateDisplay();
+		assert.deepEqual(built(), [next]);
+		assert.match(renderText(chat).join("\n"), /updated-tool/);
+		text.text = "bravo";
+		next.updateContent(message, false);
+		assert.equal(next.lastMessage, message);
+		assert.equal(next.isStreaming, false);
+		assert.deepEqual(renderText(next), ["bravo"]);
+		assert.deepEqual(built(), [next, next]);
+		downstream.mock.resetCalls();
+		first.setExpanded(true);
+		assert.deepEqual(built(), [first, next]);
+		text.text = "fresh";
+		next.updateContent(message);
+		slot.updateDisplay();
+		assert.deepEqual(built(), [first, next, next]);
+		assert.deepEqual(renderText(next), ["fresh"]);
+		downstream.mock.resetCalls();
+		first.setExpanded(false);
+		next.setOutputPad(7);
+		assert.deepEqual(built(), [first, next, next]);
+		assert.ok(next.render(80).some((line: string) => line.startsWith("       fresh")));
+		config.mode = "off";
+		hooks.refresh();
+		assert.deepEqual(renderText(next), ["fresh"]);
+		assert.doesNotMatch(renderText(chat).join("\n"), /Running|Ran for/);
+		assert.equal(next.lastMessage, message);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact：唯一成员交还原生后，静默期收拢不会写回旧正文", async () => {
+	const { restore } = installHooks({ isIdle: () => true });
+	try {
+		const member = new AssistantMessageComponent(undefined, true) as any;
+		member.updateContent({
+			role: "assistant",
+			content: [
+				{ type: "text", text: "old" },
+				{ type: "toolCall", name: "bash", id: "old-call" },
+			],
+		});
+		const final = { role: "assistant", content: [{ type: "text", text: "final" }] };
+		member.updateContent(final, false);
+		await settleFold();
+		assert.equal(member.lastMessage, final);
+		assert.deepEqual(renderText(member), ["final"]);
+	} finally {
+		restore();
+	}
+});
+
+test("compact 尾行：同一流式调用原地换 id 后只有新工具触发归位", () => {
+	const { restore } = installHooks();
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		const call = { type: "toolCall", id: "old", name: "bash", arguments: {} };
+		const message = { role: "assistant", content: [call] };
+		const anchor = new AssistantMessageComponent(undefined, true);
+		chat.addChild(anchor);
+		anchor.updateContent(message as any, true);
+		const tail = chat.children.at(-1);
+		call.id = "new";
+		anchor.updateContent(message as any, true);
+		const old = tool("bash", "old");
+		chat.addChild(old);
+		old.updateDisplay();
+		assert.equal(chat.children.at(-1), old, "已撤销的 id 不应再拉动尾行");
+		const current = tool("bash", "new");
+		chat.addChild(current);
+		current.updateDisplay();
+		assert.equal(chat.children.at(-1), tail, "新 id 到达时立即归位");
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact 尾行：组件脱离并复用后，refresh 仍把迟到工具交还原回合", () => {
+	const { hooks, restore } = installHooks({ isIdle: () => true });
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	const message = (id: string) => ({
+		role: "assistant",
+		content: [{ type: "toolCall", name: "bash", id, arguments: {} }],
+	});
+	try {
+		const first = new AssistantMessageComponent(undefined, true);
+		const reused = new AssistantMessageComponent(undefined, true);
+		chat.addChild(first);
+		first.updateContent(message("first") as any);
+		const tail = chat.children.at(-1);
+		chat.addChild(reused);
+		reused.updateContent(message("detached") as any);
+		reused.updateContent(
+			{ role: "assistant", content: [{ type: "text", text: "done" }] } as any,
+			false,
+		);
+		chat.children.splice(chat.children.indexOf(reused), 0, new UserMessageComponent("next"));
+		reused.updateContent(message("next") as any);
+		hooks.refresh();
+		assert.match(renderText(tail).join("\n"), /bash×2/);
+		const late = tool("bash", "detached");
+		chat.children.splice(chat.children.indexOf(tail) + 1, 0, late);
+		late.updateDisplay();
+		assert.equal(chat.children[chat.children.indexOf(late) + 1], tail);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact 尾行：回放在每个用户边界内排好工具组与外露行，只检查常数次历史前缀", () => {
+	const { hooks, restore } = installHooks({ isIdle: () => true });
+	const chat = new Container() as any;
+	setToolMouseTui({ children: [chat] });
+	try {
+		let prefixReads = 0;
+		chat.addChild({
+			get toolCallId() {
+				prefixReads++;
+				return undefined;
+			},
+			render: () => [],
+		});
+		const expected = [chat.children[0]];
+		for (let i = 0; i < 16; i++) {
+			const prompt = new UserMessageComponent(String(i));
+			const anchor = new AssistantMessageComponent(undefined, true);
+			const group = new Container();
+			group.addChild(tool("bash", `b${i}`));
+			const edit = tool("edit", `e${i}`, { path: "a.ts" });
+			for (const row of [prompt, anchor, group, edit]) chat.addChild(row);
+			anchor.updateContent({
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: `b${i}`, name: "bash", arguments: {} },
+					{ type: "toolCall", id: `e${i}`, name: "edit", arguments: {} },
+				],
+			} as any);
+			expected.push(prompt, anchor, group, chat.children.at(-2), edit);
+		}
+		prefixReads = 0;
+		hooks.refresh();
+		assert.ok(prefixReads <= 4, `不应为每个回合扫描前缀，实际读取 ${prefixReads} 次`);
+		assert.deepEqual(chat.children, expected);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact 会话外观刷新：每张卡失效，历史尾行按容器一次归位", (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { hooks, restore } = installHooks({ isIdle: () => true });
+	const chat = new Container() as any;
+	const requestRender = t.mock.fn();
+	setToolMouseTui({ children: [chat], requestRender });
+	try {
+		let prefixReads = 0;
+		chat.addChild({
+			get toolCallId() {
+				prefixReads++;
+				return undefined;
+			},
+			render: () => [],
+		});
+		const cards = [];
+		const expected = [chat.children[0]];
+		for (let i = 0; i < 16; i++) {
+			const user = new UserMessageComponent(String(i));
+			const anchor = new AssistantMessageComponent(undefined, true);
+			const bash = tool("bash", `b${i}`);
+			const edit = tool("edit", `e${i}`, { path: "a.ts" });
+			cards.push(bash, edit);
+			for (const row of [user, anchor, bash, edit]) chat.addChild(row);
+			anchor.updateContent({
+				role: "assistant",
+				content: [bash, edit].map(({ toolCallId: id, toolName: name }) => ({
+					type: "toolCall",
+					id,
+					name,
+					arguments: {},
+				})),
+			} as any);
+			expected.push(user, anchor, bash, chat.children.at(-2), edit);
+		}
+		hooks.refresh();
+		assert.deepEqual(chat.children, expected);
+		// 模拟恢复历史时卡片晚于尾行挂好，外观刷新也是它的首次挂载通知。
+		const late = cards[0];
+		chat.children.splice(chat.children.indexOf(late), 1);
+		chat.children.splice(chat.children.indexOf(cards[1]), 0, late);
+		const invalidated = t.mock.method(ToolExecutionComponent.prototype, "invalidate");
+		prefixReads = 0;
+		scheduleSessionRender();
+		t.mock.timers.tick(0);
+		assert.deepEqual(
+			invalidated.mock.calls.map((call) => call.this),
+			cards,
+		);
+		assert.equal(requestRender.mock.callCount(), 1);
+		assert.ok(prefixReads <= 4, `历史前缀读取了 ${prefixReads} 次`);
+		assert.deepEqual(chat.children, expected);
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+});
+
+test("compact 宿主整树 invalidate：逐项重绘，合并两条历史归位路径", (t) => {
+	const { restore } = installHooks({ isIdle: () => true });
+	const chat = new Container();
+	const root = new Container();
+	root.addChild(chat);
+	setToolMouseTui(root);
+	try {
+		let prefixReads = 0;
+		chat.addChild({
+			get toolCallId() {
+				prefixReads++;
+				return undefined;
+			},
+			render: () => [],
+		} as any);
+		const anchors = [];
+		const cards = [];
+		for (let i = 0; i < 12; i++) {
+			const anchor = new AssistantMessageComponent(undefined, true);
+			const bash = tool("bash", `b${i}`);
+			const edit = tool("edit", `e${i}`);
+			for (const row of [anchor, bash, edit]) chat.addChild(row);
+			anchor.updateContent({
+				role: "assistant",
+				content: [
+					{ type: "text", text: `body ${i}` },
+					{ type: "toolCall", id: `b${i}`, name: "bash", arguments: {} },
+					{ type: "toolCall", id: `e${i}`, name: "edit", arguments: {} },
+				],
+			} as any);
+			anchors.push(anchor);
+			cards.push(bash, edit);
+		}
+		const [anchor, bash, tail, edit] = chat.children.slice(1, 5);
+		// 已在目标位的尾行不能因为外观刷新把刚插进成员间的兄弟行搬走。
+		chat.children.splice(chat.children.indexOf(bash), 0, new Container());
+		const expected = [...chat.children];
+		const assistantUpdates = t.mock.method(AssistantMessageComponent.prototype, "updateContent");
+		const toolInvalidations = t.mock.method(ToolExecutionComponent.prototype, "invalidate");
+		try {
+			prefixReads = 0;
+			(anchor as any).lastMessage.content[0].text = "refreshed body";
+			root.invalidate();
+			assert.ok(prefixReads <= 4, `整树 invalidate 读取历史前缀 ${prefixReads} 次`);
+			assert.deepEqual(
+				assistantUpdates.mock.calls.map((call) => call.this),
+				anchors,
+			);
+			assert.deepEqual(
+				toolInvalidations.mock.calls.map((call) => call.this),
+				cards,
+			);
+			assert.match(renderText(anchor).join(" "), /refreshed body/);
+			assert.deepEqual(chat.children, expected);
+
+			// 同长度的实际挪位与摘掉尾行，下次失效分别要归位与重挂。
+			chat.children.splice(chat.children.indexOf(bash) - 1, 1);
+			chat.removeChild(tail);
+			chat.children.splice(chat.children.indexOf(edit) + 1, 0, tail);
+			root.invalidate();
+			assert.deepEqual(chat.children.slice(1, 5), [anchor, bash, tail, edit]);
+			chat.removeChild(tail);
+			root.invalidate();
+			assert.deepEqual(chat.children.slice(1, 5), [anchor, bash, tail, edit]);
+		} finally {
+			assistantUpdates.mock.restore();
+		}
+	} finally {
+		setToolMouseTui(null);
+		restore();
+	}
+	assert.equal(Object.hasOwn(chat, "invalidate"), false);
 });
 
 test("compact 尾行：reset 后同 anchor 残留的旧尾行被清扫", async () => {

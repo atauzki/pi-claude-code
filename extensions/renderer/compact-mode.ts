@@ -181,9 +181,18 @@ type CompactModePatch = {
 	toolInstalledUpdateDisplay: () => void;
 	toolOriginalRender: (width: number) => string[];
 	toolOriginalUpdateDisplay: () => void;
+	withToolAppearanceRefresh: <T>(refresh: () => T, invalidating?: any) => T;
 	assertAssistantOwnership: () => void;
 	dispose: () => void;
 };
+
+/** 会话外观重绘仍逐卡失效，只合并 compact 历史尾行的归位。 */
+export function withToolAppearanceRefresh(refresh: () => void): void {
+	const patch = patchRegistry.get<CompactModePatch>(COMPACT_MODE_PATCH_KEY);
+	if (config.mode === "compact" && patch?.withToolAppearanceRefresh)
+		patch.withToolAppearanceRefresh(refresh);
+	else refresh();
+}
 
 const trackedAssistantComponents = new Set<any>();
 const trackedToolComponents = new Set<any>();
@@ -339,6 +348,17 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		toolInstalledUpdateDisplay: undefined as any,
 		toolOriginalRender: toolPrototype.render,
 		toolOriginalUpdateDisplay: toolPrototype.updateDisplay,
+		withToolAppearanceRefresh(refresh, invalidating) {
+			if (appearanceLayout) return refresh();
+			const batch: TailLayout = { locations: new Map(), rounds: new Set(), invalidating };
+			appearanceLayout = batch;
+			try {
+				return refresh();
+			} finally {
+				appearanceLayout = undefined;
+				placeCollectedTails(batch);
+			}
+		},
 		assertAssistantOwnership: () => {},
 		dispose: () => {},
 	};
@@ -362,6 +382,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		anchor: any;
 		messages: Map<any, any>;
 		detachedMessages: any[];
+		toolIds: Set<string>;
 		active: boolean;
 		suppressedToolIds: Set<string>;
 		/** live 槽位内联渲染的工具 id；回合结束时随槽位一起交还外层。 */
@@ -389,6 +410,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	let roundByComponent = new WeakMap<object, CompactRound>();
 	/** 本 pass 建起的回合（含被收编的）：清扫孤儿尾行的在册名单。 */
 	const liveRounds = new Set<CompactRound>();
+	const roundByToolId = new Map<string, CompactRound>();
 	const expandedRoundToolIds = new Set<string>();
 	/** 用户显式点开的 round 内工具；强制折叠不压回这些 id。 */
 	const explicitRoundToolIds = new Set<string>();
@@ -633,14 +655,60 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		...round.detachedMessages,
 	];
 
-	const roundToolCallIds = (round: CompactRound): Set<string> => {
+	// 流式 content 可原地增删 id。用上次的快照撤销旧归属，仅重算变更的回合。
+	const indexRoundTools = (round: CompactRound): void => {
 		const ids = new Set<string>();
 		for (const message of roundMessages(round)) {
 			for (const item of Array.isArray(message?.content) ? message.content : []) {
 				if (item?.type === "toolCall" && typeof item.id === "string") ids.add(item.id);
 			}
 		}
-		return ids;
+		for (const id of round.toolIds) {
+			if (!ids.has(id) && roundByToolId.get(id) === round) roundByToolId.delete(id);
+		}
+		round.toolIds = ids;
+		for (const id of ids) roundByToolId.set(id, round);
+	};
+
+	// Pi 的流式帧、样式 invalidate 和思考展开都会重入 updateContent，即使消息身份未变。
+	// 只在两次通知之间复用成员正文；回合切换视图时重新走原 renderer。
+	type MemberView = "body" | "preview" | "panel";
+	type PanelEntry = { child?: any; toolId?: string; toolName?: string };
+	const memberBodies = new WeakMap<
+		object,
+		{ view: MemberView; parts: PanelEntry[]; bodyLength: number }
+	>();
+	const memberParts = (
+		component: any,
+		view: MemberView,
+		build: () => PanelEntry[],
+	): PanelEntry[] => {
+		const cached = memberBodies.get(component);
+		const container = component.contentContainer;
+		if (cached?.view === view) {
+			// anchor 可能在正文后内联了尾行、面板或状态行，先撤掉旧附加件。
+			while (container.children.length > cached.bodyLength)
+				container.removeChild(container.children.at(-1));
+			return cached.parts;
+		}
+		const parts = build();
+		memberBodies.set(component, { view, parts, bodyLength: container.children.length });
+		return parts;
+	};
+
+	const setRoundMessage = (round: CompactRound, component: any, message: any): void => {
+		const append =
+			replay?.collecting && !round.messages.has(component) && !round.detachedMessages.length;
+		round.messages.set(component, message);
+		if (append) {
+			for (const item of message.content) {
+				if (item?.type !== "toolCall" || typeof item.id !== "string") continue;
+				round.toolIds.add(item.id);
+				roundByToolId.set(item.id, round);
+			}
+		} else indexRoundTools(round);
+		// abort/error/length 仍然是消息顺序上的边界。
+		if (replay?.collecting && messageStopStatus(message)) endRound(round);
 	};
 
 	/**
@@ -654,7 +722,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		for (const component of round.messages.keys()) {
 			if (component?.isStreaming === true) return true;
 		}
-		const ids = roundToolCallIds(round);
+		const ids = round.toolIds;
 		if (ids.size === 0) return false;
 		for (const tool of trackedToolComponents) {
 			const id = tool?.toolCallId;
@@ -688,47 +756,54 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		return false;
 	};
 
-	/**
-	 * anchor 所在的 transcript 容器（pi chatContainer）。
-	 * 优先走分组补丁在 addChild 时挂的父指针；没有则沿 tui 组件树找直属父容器。
-	 */
-	const tailContainerOf = (anchor: any): any => {
-		const keyed = anchor?.[TOOL_GROUPING_PARENT_KEY];
-		if (keyed && Array.isArray(keyed.children) && keyed.children.includes(anchor)) {
-			return keyed;
-		}
-		let found: any;
-		walkComponentTree(getToolMouseTui(), (value: any) => {
-			if (found) return false;
-			if (Array.isArray(value?.children) && value.children.includes(anchor)) {
-				found = value;
-				return false;
-			}
-			return undefined;
-		});
-		return found;
+	type TailLayout = {
+		/** 宿主同步 invalidate 的容器；回放和逐工具刷新走原有的批量归位。 */
+		invalidating?: any;
+		locations: Map<any, { parent: any; index: number }>;
+		rounds: Set<CompactRound>;
 	};
-
-	/** 组件在树里的直属父容器。TUI 切换/reparent 后缓存的 container 会过期。 */
-	const containerOfHost = (host: any): any => {
-		let found: any;
-		walkComponentTree(getToolMouseTui(), (value: any) => {
-			if (found) return false;
-			if (Array.isArray(value?.children) && value.children.includes(host)) {
-				found = value;
-				return false;
+	let appearanceLayout: TailLayout | undefined;
+	let replay:
+		| (TailLayout & {
+				collecting: boolean;
+				dirty: Set<CompactRound>;
+				tools: Map<string, any>;
+		  })
+		| undefined;
+	const containerOf = (
+		component: any,
+		hint = component?.[TOOL_GROUPING_PARENT_KEY],
+		locations = replay?.locations,
+	): any => {
+		const cached = locations?.get(component);
+		if (cached && cached.parent.children[cached.index] === component) return cached.parent;
+		let parent = hint;
+		if (!Array.isArray(parent?.children) || !parent.children.includes(component)) {
+			parent = undefined;
+			walkComponentTree(getToolMouseTui(), (value: any) => {
+				if (parent) return false;
+				if (Array.isArray(value.children) && value.children.includes(component)) {
+					parent = value;
+					return false;
+				}
+				return undefined;
+			});
+		}
+		if (parent && locations) {
+			for (const [index, row] of parent.children.entries()) {
+				locations.set(row, { parent, index });
 			}
-			return undefined;
-		});
-		return found;
+		}
+		return parent;
 	};
 
 	/** 回合成员判定：本回合的 assistant 组件，或归属本回合的工具（含分组容器）。 */
 	const roundMemberMatcher = (round: CompactRound): ((value: any) => boolean) => {
-		const ids = roundToolCallIds(round);
+		const ids = round.toolIds;
 		const matchesTool = (value: any): boolean =>
 			typeof value?.toolCallId === "string" && ids.has(value.toolCallId);
 		return (value: any): boolean =>
+			value === round.anchor ||
 			round.messages.has(value) ||
 			matchesTool(value) ||
 			(Array.isArray(value?.children) && value.children.some(matchesTool));
@@ -751,10 +826,12 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	 * 组件还没挂进容器时判断不了，按不隔开处理（会话重放的 refresh 会再求值一次）。
 	 */
 	const crossesUserMessage = (round: CompactRound, component: any): boolean => {
-		const container = tailContainerOf(round.anchor);
+		const container = containerOf(round.anchor);
 		const children = container?.children;
 		if (!Array.isArray(children)) return false;
-		const index = children.indexOf(component);
+		const cached = replay?.locations.get(component)?.index;
+		const index =
+			cached !== undefined && children[cached] === component ? cached : children.indexOf(component);
 		if (index < 0) return false;
 		const isMember = roundMemberMatcher(round);
 		for (let i = index - 1; i >= 0; i--) {
@@ -780,7 +857,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 
 	/** 尾行实际所在容器；缓存的 container 过期时按树找回来。 */
 	const tailHostContainer = (tail: MountedRoundTail): any =>
-		containerOfHost(tail.host) ??
+		containerOf(tail.host, null) ??
 		(tail.container?.children?.includes?.(tail.host) === true ? tail.container : undefined);
 
 	/** 摘尾行：按实际所在容器摘，避免缓存过期时摘了个空、行留在树上。 */
@@ -859,17 +936,9 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	 * 尾行已在目标位就不动容器：展开/收起只换 tail.parts，无谓的重摘重插
 	 * 本身就是摘要行挪位的来源。
 	 */
-	const syncTailPosition = (round: CompactRound): void => {
-		const tail = round.tail;
-		if (!tail?.host) return;
-		const container =
-			tail.container?.children?.includes?.(round.anchor) === true
-				? tail.container
-				: tailContainerOf(round.anchor);
-		if (!container || !Array.isArray(container.children)) return;
-		tail.container = container;
-		const children = container.children as any[];
-		const ids = roundToolCallIds(round);
+	const placeTail = (round: CompactRound, children: any[]): void => {
+		const tail = round.tail!;
+		const ids = round.toolIds;
 		const live = roundLive(round);
 		const isMember = roundMemberMatcher(round);
 		// 收尾后，本回合的外露行（edit/write/ask）一律排到摘要行之下；
@@ -877,49 +946,53 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		const staysAbove = (value: any): boolean =>
 			isMember(value) && (!isOuterToolRow(ids, value) || live);
 		const pinToEnd = live && round.anchor?.expanded !== true;
-		/** 摘要行落在第一个外露行之前：外层行切出的那一段到此为止。 */
-		const outerFirst = (list: any[]): number => {
-			if (live) return -1;
-			for (let i = 0; i < list.length; i++) if (isOuterToolRow(ids, list[i])) return i;
-			return -1;
-		};
-		const current = children.indexOf(tail.host);
-		// 摘尾行前先定目标位，已在位就整段跳过。
-		let last = -1;
-		for (let i = 0; i < children.length; i++) {
-			if (children[i] === tail.host || !staysAbove(children[i])) continue;
-			last = i;
-		}
-		const outer = outerFirst(children);
-		// 外露行压在摘要行上方就前移；已经在下方就别再越过它，否则每帧来回搬。
-		let desired = pinToEnd || last < 0 ? children.length - 1 : last + 1;
-		if (!pinToEnd && outer >= 0 && outer < current) desired = outer;
-		if (current === desired) return;
-		if (current >= 0) children.splice(current, 1);
+		if (pinToEnd && children.at(-1) === tail.host) return;
+		let current = -1;
 		let first = -1;
-		last = -1;
+		let last = -1;
+		let outer = -1;
+		let displacedOuter = false;
 		for (let i = 0; i < children.length; i++) {
-			if (!staysAbove(children[i])) continue;
-			if (first < 0) first = i;
-			last = i;
-		}
-		const lastMember = last >= 0 ? children[last] : undefined;
-		const intruders: any[] = [];
-		for (let i = last - 1; i > first; i--) {
-			// 用户消息永远留在原地：挪走会把别人的消息挪到用户消息下面去。
-			// custom 通知同理：它是回合内的透明行，不被统计也不挪位。
-			if (
-				staysAbove(children[i]) ||
-				isUserMessageComponent(children[i]) ||
-				isTransparentComponent(children[i])
-			) {
-				continue;
+			const row = children[i];
+			if (row === tail.host) current = i;
+			else if (!live && isOuterToolRow(ids, row)) {
+				if (outer < 0) outer = i;
+			} else if (isMember(row)) {
+				if (first < 0) first = i;
+				// 成员间的外露行随外来行一起移到摘要之后，插入点取区间外的第一条。
+				if (outer > first) {
+					displacedOuter = true;
+					outer = -1;
+				}
+				last = i;
 			}
-			intruders.unshift(children.splice(i, 1)[0]);
 		}
-		if (lastMember) last = children.indexOf(lastMember);
-		const outerAfter = outerFirst(children);
-		const insertAt = outerAfter >= 0 ? outerAfter : last < 0 ? children.length : last + 1;
+		let insertAt = outer >= 0 ? outer : last >= 0 ? last + 1 : children.length;
+		if (
+			!pinToEnd &&
+			!displacedOuter &&
+			current >= 0 &&
+			(current === insertAt || current + 1 === insertAt)
+		)
+			return;
+		if (current >= 0) {
+			children.splice(current, 1);
+			if (current < first) first--;
+			if (current < last) last--;
+			if (current < insertAt) insertAt--;
+		}
+		const intruders: any[] = [];
+		let write = first + 1;
+		for (let i = first + 1; i < last; i++) {
+			const row = children[i];
+			if (staysAbove(row) || isUserMessageComponent(row) || isTransparentComponent(row)) {
+				children[write++] = row;
+			} else intruders.push(row);
+		}
+		if (intruders.length) {
+			children.splice(write, intruders.length);
+			if (insertAt > last) insertAt -= intruders.length;
+		}
 		if (pinToEnd) {
 			// 活回合：外来行压到最后成员之后，尾行占容器最末。
 			children.splice(insertAt, 0, ...intruders);
@@ -927,7 +1000,130 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		} else {
 			children.splice(insertAt, 0, tail.host, ...intruders);
 		}
+	};
+
+	// 宿主切主题时直接失效整棵树。只包实际承载尾行的容器实例；换容器或卸载时还原。
+	let invalidateScope: { container: any; restore(): void } | undefined;
+	const watchContainerInvalidate = (container: any): void => {
+		if (invalidateScope?.container === container) return;
+		const original = container.invalidate;
+		if (typeof original !== "function") return;
+		const own = Object.hasOwn(container, "invalidate");
+		const wrapped = function (this: any, ...args: any[]) {
+			if (!patch.active || config.mode !== "compact" || invalidateScope?.container !== this)
+				return original.apply(this, args);
+			return patch.withToolAppearanceRefresh(() => original.apply(this, args), this);
+		};
+		if (!Reflect.set(container, "invalidate", wrapped)) return;
+		invalidateScope?.restore();
+		invalidateScope = {
+			container,
+			restore() {
+				if (container.invalidate !== wrapped) return;
+				if (own) container.invalidate = original;
+				else delete container.invalidate;
+			},
+		};
+	};
+
+	const syncTailPosition = (
+		round: CompactRound,
+		container: any,
+		batch: TailLayout | undefined = replay,
+	): void => {
+		const tail = round.tail;
+		if (!tail || !container) return;
+		watchContainerInvalidate(container);
+		if (!replay && appearanceLayout?.invalidating) {
+			const mounted = appearanceLayout.locations.get(tail.host);
+			if (
+				appearanceLayout.invalidating === container &&
+				!roundLive(round) &&
+				!round.pendingLiveTool &&
+				round.anchor.expanded !== true &&
+				round.messages.has(round.anchor) &&
+				tail.container === container &&
+				mounted &&
+				mounted.parent === container &&
+				container.children[mounted.index] === tail.host
+			)
+				batch = appearanceLayout;
+			else appearanceLayout.rounds.delete(round);
+		}
+		if (tail.container && tail.container !== container) tail.container.removeChild?.(tail.host);
+		tail.container = container;
 		tail.host[TOOL_GROUPING_PARENT_KEY] = container;
+		if (batch) batch.rounds.add(round);
+		else placeTail(round, container.children);
+	};
+
+	/** 回放按容器读一次兄弟序列，定位只处理各段自己的行。跨段交错的工具组走逐回合兜底。 */
+	const placeReplayTails = (container: any, rounds: Set<CompactRound>, mounted: boolean) => {
+		const fallback = () => {
+			for (const round of rounds) placeTail(round, container.children);
+		};
+		const hosts = new Set<any>();
+		const assistants = new Map<any, CompactRound>();
+		for (const round of rounds) {
+			// 外观刷新时把现有尾行留在本段：placeTail 能识别已归位，不误搬成员间的外来行。
+			if (mounted) {
+				// 同 id 被后来的回合认领时，单值索引无法证明旧回合的成员区间。
+				for (const id of round.toolIds) if (roundByToolId.get(id) !== round) return fallback();
+				assistants.set(round.tail!.host, round);
+			} else hosts.add(round.tail!.host);
+			for (const member of round.messages.keys()) assistants.set(member, round);
+		}
+		const rows: any[] = [];
+		const ranges = new Map<CompactRound, { first: number; last: number }>();
+		let previous: CompactRound | undefined;
+		for (const row of container.children) {
+			if (hosts.has(row)) continue;
+			const index = rows.push(row) - 1;
+			let owner = assistants.get(row) ?? roundByToolId.get(row?.toolCallId);
+			if (Array.isArray(row?.children)) {
+				for (const child of row.children) {
+					const member = roundByToolId.get(child?.toolCallId);
+					if (!member) continue;
+					if (owner && owner !== member) return fallback();
+					owner = member;
+				}
+			}
+			if (!owner || !rounds.has(owner)) continue;
+			const range = ranges.get(owner);
+			if (!range) ranges.set(owner, { first: index, last: index });
+			else if (previous === owner) range.last = index;
+			else return fallback();
+			previous = owner;
+		}
+		if (ranges.size !== rounds.size) return fallback();
+		const children = container.children as any[];
+		const pinned: any[] = [];
+		let cursor = 0;
+		let write = 0;
+		for (const [round, { first, last }] of ranges) {
+			while (cursor < first) children[write++] = rows[cursor++];
+			const segment = rows.slice(first, last + 1);
+			placeTail(round, segment);
+			if (roundLive(round) && round.anchor.expanded !== true) pinned.push(segment.pop());
+			for (const row of segment) children[write++] = row;
+			cursor = last + 1;
+		}
+		while (cursor < rows.length) children[write++] = rows[cursor++];
+		for (const host of pinned) children[write++] = host;
+		children.length = write;
+	};
+
+	const placeCollectedTails = (batch: TailLayout): void => {
+		const containers = new Map<any, Set<CompactRound>>();
+		for (const round of batch.rounds) {
+			if (!round.tail || round.tail.round !== round) continue;
+			const container = round.tail.container;
+			const rounds = containers.get(container);
+			if (rounds) rounds.add(round);
+			else containers.set(container, new Set([round]));
+		}
+		for (const [container, rounds] of containers)
+			placeReplayTails(container, rounds, batch.invalidating === container);
 	};
 
 	const unmountRoundTail = (round: CompactRound): void => {
@@ -944,16 +1140,15 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	 * 尾行压回末尾。只有 live/收尾静默期的回合还会长工具。
 	 */
 	const syncTailForTool = (toolCallId: string): void => {
-		if (!toolCallId) return;
-		for (const round of allRounds()) {
-			if (!roundToolCallIds(round).has(toolCallId)) continue;
-			// 工具收尾后活干完了：挂起的收尾请求当场兑现，摘要行立刻翻成 Ran for。
-			if (retryDeferredFinalize(round)) return;
-			// 槽位是在消息更新时画的，当时工具组件还不存在：组件到了就补上。
-			// 参数流式更新也走这里，槽位卡跟着换内容。
-			if (round.pendingLiveTool || roundLive(round)) renderRound(round);
-			else if (round.tail) syncTailPosition(round);
-			return;
+		const round = roundByToolId.get(toolCallId);
+		if (!round || renderingRound === round || retryDeferredFinalize(round) || replay) return;
+		// 声明先到、组件后挂：补画槽位；已收尾的回合只归位。
+		if (round.pendingLiveTool || roundLive(round) || round.anchor.expanded === true)
+			renderRound(round);
+		else if (round.tail) {
+			const toolBatch = appearanceLayout?.invalidating ? undefined : appearanceLayout;
+			const container = containerOf(round.anchor, undefined, appearanceLayout?.locations);
+			syncTailPosition(round, container, toolBatch);
 		}
 	};
 
@@ -981,6 +1176,9 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			}
 		}
 		if (!prior) return;
+		for (const id of prior.toolIds) {
+			if (roundByToolId.get(id) === prior) roundByToolId.delete(id);
+		}
 		round.startedAt = prior.startedAt;
 		if (typeof prior.wallStartedAt === "number") round.wallStartedAt = prior.wallStartedAt;
 		if (prior.detachedMessages.length) round.detachedMessages.push(...prior.detachedMessages);
@@ -1004,6 +1202,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			anchor,
 			messages: new Map(),
 			detachedMessages: [],
+			toolIds: new Set(),
 			active: true,
 			suppressedToolIds: new Set(),
 			liveSlotToolIds: new Set(),
@@ -1023,9 +1222,15 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	 * contentContainer——与旧行为一致。
 	 */
 	const mountRoundTail = (round: CompactRound, makeParts: (identity: any) => any[]): void => {
-		if (!tailContainerOf(round.anchor)) {
+		const container = containerOf(
+			round.anchor,
+			undefined,
+			replay?.locations ?? appearanceLayout?.locations,
+		);
+		if (!container) {
 			// anchor 不在任何容器里（独立渲染/未挂载）：退回 anchor 内部，与旧行为一致。
 			unmountRoundTail(round);
+			if (!round.messages.has(round.anchor)) return;
 			for (const part of makeParts(round.anchor)) {
 				round.anchor?.contentContainer?.addChild?.(part);
 			}
@@ -1034,7 +1239,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		const tail = ensureTailHost(round);
 		tail.parts = makeParts(tail.host);
 		tail.host.children = tail.parts;
-		syncTailPosition(round);
+		syncTailPosition(round, container);
 	};
 
 	/**
@@ -1052,9 +1257,34 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		return false;
 	};
 
+	const collectToolsById = (): Map<string, any> => {
+		const tools = new Map<string, any>();
+		for (const tool of trackedToolComponents) {
+			if (typeof tool?.toolCallId === "string") tools.set(tool.toolCallId, tool);
+		}
+		return tools;
+	};
+
 	/** 运行中的工具：已开始且尚无最终结果。 */
 	const isRunningTool = (tool: any): boolean =>
 		tool?.executionStarted === true && (!tool.result || tool.isPartial === true);
+
+	const collapsedMember = (round: CompactRound, component: any, message: any, preview = false) =>
+		memberParts(component, preview ? "preview" : "body", () => {
+			let parts: PanelEntry[] = [];
+			if (preview) {
+				passThroughAssistant(component, message);
+				parts = component.contentContainer.children
+					.filter((kid: any) => typeof kid?.setHintHovered === "function")
+					.map((child: any) => ({ child }));
+			}
+			renderAssistantWithoutThinking(
+				component,
+				component === round.anchor ? message : { ...message, stopReason: "stop" },
+			);
+			component.lastMessage = message;
+			return parts;
+		});
 
 	/**
 	 * live 围观态：正文 + 摘要行照折叠态渲染，只在摘要行下多一张槽位卡。
@@ -1075,31 +1305,13 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			if (hasTrailingThinking(message)) previewComponent = component;
 		}
 
-		const thinkingKids: any[] = [];
+		let thinkingKids: PanelEntry[] = [];
 		for (const [component, message] of round.messages) {
-			if (component === previewComponent) {
-				passThroughAssistant(component, message);
-				const kids = Array.isArray(component.contentContainer?.children)
-					? [...component.contentContainer.children]
-					: [];
-				component.contentContainer?.clear?.();
-				// 只摘思考预览块进槽位；已收尾的思考回收进摘要行。
-				for (const kid of kids) {
-					if (typeof kid?.setHintHovered === "function") thinkingKids.push(kid);
-				}
-			}
-			// text 在各消息自己的位置渲染，不随回合折叠态；非 anchor 成员的
-			// 中止/错误状态仍汇总在 anchor 外层，不在成员处重复成行。
-			renderAssistantWithoutThinking(
-				component,
-				component === round.anchor ? message : { ...message, stopReason: "stop" },
-			);
+			const parts = collapsedMember(round, component, message, component === previewComponent);
+			if (component === previewComponent) thinkingKids = parts;
 		}
 
-		const toolsById = new Map<string, any>();
-		for (const tool of trackedToolComponents) {
-			if (typeof tool?.toolCallId === "string") toolsById.set(tool.toolCallId, tool);
-		}
+		const toolsById = replay?.tools ?? collectToolsById();
 		let runningTool: any;
 		let lastTool: any;
 		let missingTool = false;
@@ -1126,7 +1338,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		const slotTool = thinkingKids.length > 0 ? undefined : (runningTool ?? lastTool);
 		const cardItems: Array<{ child?: any; tool?: any }> = slotTool
 			? [{ tool: slotTool }]
-			: thinkingKids.map((child) => ({ child }));
+			: thinkingKids;
 
 		const anchor = round.anchor;
 		const pad = Number(anchor.outputPad) || 0;
@@ -1154,24 +1366,53 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			}
 			return parts;
 		});
-		appendStopStatus(anchor, stopStatus);
+		if (round.messages.has(anchor)) appendStopStatus(anchor, stopStatus);
 	};
 
+	let renderingRound: CompactRound | undefined;
 	const renderRound = (round: CompactRound): void => {
+		if (replay?.collecting) {
+			// 未空闲的 replay 仍要等迟到的工具，尽管槽位卡要等 flush 才构造。
+			if (roundLive(round) && round.anchor.expanded !== true && !sessionIdle()) {
+				const { tools } = replay;
+				round.pendingLiveTool = Array.from(round.messages.values()).some((message) =>
+					message.content.some(
+						(item: any) =>
+							item?.type === "toolCall" &&
+							typeof item.id === "string" &&
+							!OUTER_TOOLS.has(item.name) &&
+							!tools.has(item.id),
+					),
+				);
+			}
+			replay.dirty.add(round);
+			return;
+		}
+		// 强制收起工具会同步重入 updateDisplay，本次绘制已经覆盖它的状态。
+		const previous = renderingRound;
+		renderingRound = round;
+		try {
+			paintRound(round);
+		} finally {
+			renderingRound = previous;
+		}
+	};
+
+	const paintRound = (round: CompactRound): void => {
 		const messages = roundMessages(round);
 		const stopStatus = roundStopStatus(messages);
 		if (stopStatus) endRound(round);
 		// Running 时每次 render 重算时长（含挂钟下限）；结束后固定。
 		// 静默期内回合已收尾，摘要行直接给 Ran for，只有槽位卡多留一拍。
 		const getSummary = () => summarize(roundMessages(round), round.active, round);
-		const summary = getSummary();
+
 		for (const id of round.suppressedToolIds) expandedRoundToolIds.delete(id);
 		round.suppressedToolIds.clear();
 		// 回合收起（或本回合不在展开态）时忘掉用户的单开选择，并把面板接管的工具一起收回：
 		// 少了后一步，被点开的工具会带着自身的 expanded 落到 toolInstalledRender 的放行分支，
 		// 面板一收就单独渲染成一张卡。
 		if (round.anchor.expanded !== true) {
-			const ids = roundToolCallIds(round);
+			const ids = round.toolIds;
 			for (const id of ids) explicitRoundToolIds.delete(id);
 			collapseTools(
 				(tool) =>
@@ -1214,11 +1455,8 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			// 展开内容留在摘要行那个位置：回合最后一个成员（含 write/edit）之后。
 			// 放进 anchor 内部会跳到回合起点，盖到中间的 write/edit 上面。
 			// anchor 未挂进 transcript 时没有这个位置，退回 anchor 内部。
-			const mounted = Boolean(tailContainerOf(round.anchor));
-			const toolsById = new Map<string, any>();
-			for (const tool of trackedToolComponents) {
-				if (typeof tool?.toolCallId === "string") toolsById.set(tool.toolCallId, tool);
-			}
+			const mounted = Boolean(containerOf(round.anchor));
+			const toolsById = replay?.tools ?? collectToolsById();
 			// 助手文本按原生渲染、不进面板（面板只留 thinking 与工具卡）。
 			// thinking/工具卡按连续段各包一张面板；先出文本再出面板，
 			// 否则消息内容里的 thinking（[thinking, text, toolCall]）会盖到文本上面。
@@ -1268,43 +1506,45 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			};
 			type LocalEntry = { outside: boolean; child?: any; toolId?: string; toolName?: string };
 			for (const [component, message] of round.messages) {
-				passThroughAssistant(component, message);
-				const kids = Array.isArray(component.contentContainer?.children)
-					? [...component.contentContainer.children]
-					: [];
-				component.contentContainer?.clear?.();
-				const cursor = { i: 0 };
-				let inThinkingRun = false;
-				// 本消息产出先收集再发射：文本（含其前导 Spacer）统一排在面板前面。
-				const local: LocalEntry[] = [];
-				const takeRun = (outside: boolean) => {
-					while (cursor.i < kids.length && isSpacerComponent(kids[cursor.i])) {
-						local.push({ outside, child: kids[cursor.i++] });
-					}
-					if (cursor.i < kids.length) local.push({ outside, child: kids[cursor.i++] });
-				};
-				for (const item of Array.isArray(message?.content) ? message.content : []) {
-					if (item?.type === "thinking") {
-						if (!String(item.thinking ?? "").trim()) continue;
-						if (!inThinkingRun) {
-							takeRun(false);
-							inThinkingRun = true;
+				const panel = memberParts(component, "panel", () => {
+					passThroughAssistant(component, message);
+					const kids = Array.isArray(component.contentContainer?.children)
+						? [...component.contentContainer.children]
+						: [];
+					component.contentContainer?.clear?.();
+					const cursor = { i: 0 };
+					let inThinkingRun = false;
+					// 本消息产出先收集再发射：文本（含其前导 Spacer）统一排在面板前面。
+					const local: LocalEntry[] = [];
+					const takeRun = (outside: boolean) => {
+						while (cursor.i < kids.length && isSpacerComponent(kids[cursor.i])) {
+							local.push({ outside, child: kids[cursor.i++] });
 						}
-						continue;
+						if (cursor.i < kids.length) local.push({ outside, child: kids[cursor.i++] });
+					};
+					for (const item of Array.isArray(message?.content) ? message.content : []) {
+						if (item?.type === "thinking") {
+							if (!String(item.thinking ?? "").trim()) continue;
+							if (!inThinkingRun) {
+								takeRun(false);
+								inThinkingRun = true;
+							}
+							continue;
+						}
+						inThinkingRun = false;
+						if (item?.type === "text" && String(item.text ?? "").trim()) {
+							takeRun(true);
+							continue;
+						}
+						if (item?.type === "toolCall" && typeof item.id === "string") {
+							local.push({ outside: false, toolId: item.id, toolName: item.name });
+						}
 					}
-					inThinkingRun = false;
-					if (item?.type === "text" && String(item.text ?? "").trim()) {
-						takeRun(true);
-						continue;
-					}
-					if (item?.type === "toolCall" && typeof item.id === "string") {
-						local.push({ outside: false, toolId: item.id, toolName: item.name });
-					}
-				}
-				while (cursor.i < kids.length) local.push({ outside: false, child: kids[cursor.i++] });
-				for (const entry of local) if (entry.outside) takeChild(component, entry.child, true);
-				for (const entry of local) {
-					if (entry.outside) continue;
+					while (cursor.i < kids.length) local.push({ outside: false, child: kids[cursor.i++] });
+					for (const entry of local) if (entry.outside) takeChild(component, entry.child, true);
+					return local.filter((entry) => !entry.outside);
+				});
+				for (const entry of panel) {
 					if (entry.toolId) placeTool(entry.toolId, entry.toolName);
 					else takeChild(component, entry.child, false);
 				}
@@ -1316,7 +1556,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 					}
 				}
 			}
-			const ids = roundToolCallIds(round);
+			const ids = round.toolIds;
 			for (const id of ids) {
 				round.suppressedToolIds.add(id);
 				expandedRoundToolIds.add(id);
@@ -1336,12 +1576,12 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			if (mounted) {
 				if (anchorChildren.length > 0) mountRoundTail(round, () => anchorChildren);
 				else unmountRoundTail(round);
-			} else {
+			} else if (round.messages.has(round.anchor)) {
 				unmountRoundTail(round);
 				for (const child of anchorChildren) round.anchor.contentContainer.addChild(child);
 			}
 			// 展开卡内工具会显示 error，外层仍挂 abort/length，避免只藏在折叠工具里。
-			appendStopStatus(round.anchor, stopStatus);
+			if (round.messages.has(round.anchor)) appendStopStatus(round.anchor, stopStatus);
 			return;
 		}
 
@@ -1351,27 +1591,17 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			return;
 		}
 
-		for (const [component, message] of round.messages) {
-			if (component === round.anchor) {
-				renderAssistantWithoutThinking(component, message);
-				// 空摘要不挂行（getter 在 Running 启动瞬间也可能短暂为空）。
-				// 只剩外层卡的回合同样不挂：摘要行没有可汇总的内容。
-				if ((summary || round.active) && (round.active || roundHasSummaryContent(round))) {
-					mountRoundTail(round, (identity) => [
-						compactAssistantLineComponent(identity, getSummary, deps.query, {
-							isHovered: () => hoveredAssistantComponent === identity,
-						}),
-					]);
-				} else {
-					unmountRoundTail(round);
-				}
-				// 折叠时工具行被隐藏：abort/error/length 必须挂在摘要外层。
-				appendStopStatus(component, stopStatus);
-			} else {
-				// 成员的 text 同样留在自己组件上；中止状态只在 anchor 外层报一次。
-				renderAssistantWithoutThinking(component, { ...message, stopReason: "stop" });
-			}
-		}
+		for (const [component, message] of round.messages) collapsedMember(round, component, message);
+		// 已收尾的摘要固定到下一次消息/样式更新。
+		if (roundHasSummaryContent(round)) {
+			const summary = getSummary();
+			mountRoundTail(round, (identity) => [
+				compactAssistantLineComponent(identity, summary, deps.query, {
+					isHovered: () => hoveredAssistantComponent === identity,
+				}),
+			]);
+		} else unmountRoundTail(round);
+		if (round.messages.has(round.anchor)) appendStopStatus(round.anchor, stopStatus);
 	};
 
 	const activateRound = (round: CompactRound): void => {
@@ -1411,9 +1641,11 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	};
 
 	const resetRounds = (): void => {
+		settleGeneration++;
 		for (const round of [...pendingFoldRounds]) clearFoldTimer(round);
 		activeRound = undefined;
 		liveRounds.clear();
+		roundByToolId.clear();
 		roundByComponent = new WeakMap();
 		expandedRoundToolIds.clear();
 		explicitRoundToolIds.clear();
@@ -1473,6 +1705,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		if (self[ASSISTANT_REENTRY_KEY] === patch) {
 			return patch.assistantNative.call(this, message, isStreaming);
 		}
+		memberBodies.delete(this);
 		self.lastMessage = message;
 		// 浏览层副本：不进回合跟踪，按原生方式渲染完整消息。
 		if (isTranscriptComponent(this)) return passThroughAssistant(this, message, isStreaming);
@@ -1519,7 +1752,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 					// 隔开（steer/上回合没正文）时由 joinOrCreateRound 收尾另起。
 					round = joinOrCreateRound(this, message);
 					roundByComponent.set(this, round);
-					round.messages.set(this, message);
+					setRoundMessage(round, this, message);
 					if (isUsableTimestamp(message.timestamp) && message.timestamp < round.startedAt) {
 						round.startedAt = message.timestamp;
 					}
@@ -1536,6 +1769,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 				if (activeRound) finishRound(activeRound, message?.timestamp);
 				return passThroughAssistant(this, message);
 			}
+			setRoundMessage(round, this, message);
 			if (hasOuterToolCall && !round.outerSealed && roundLive(round)) {
 				// 消息入段后流式增长才冒出外层调用（先 thinking 后 toolCall）：
 				// 就地封口所在段，本条消息按消息级归属留在原段，后续消息另起一段。
@@ -1544,7 +1778,6 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 				round.outerSealed = true;
 				sealRound(round, message?.timestamp);
 			}
-			round.messages.set(this, message);
 			if (isUsableTimestamp(message.timestamp) && message.timestamp < round.startedAt) {
 				round.startedAt = message.timestamp;
 			}
@@ -1552,18 +1785,22 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			return undefined;
 		}
 
+		const round = roundByComponent.get(this);
+		// 空帧或最终正文可能原地清空先前的调用，即便消息即将 detached 也要撤销旧 id。
+		if (round?.toolIds.size && round.messages.get(this)?.content === content)
+			indexRoundTools(round);
 		if (hasText) {
-			const round = roundByComponent.get(this);
 			const previousMessage = round?.messages.get(this);
 			// 消息还在流式时正文不是回合边界：同一条消息常常先出正文、再出 toolCall，
 			// 这时收尾会在下一帧另起一条摘要行，一段工作被拆成两条。
 			// 正文先按成员渲染，等消息收尾（isStreaming=false）再判。
 			if (round && previousMessage && self.isStreaming === true) {
-				round.messages.set(this, message);
+				setRoundMessage(round, this, message);
 				renderRound(round);
 				return undefined;
 			}
-			if (round && previousMessage && (round.anchor !== this || round.messages.size > 1)) {
+			if (round && previousMessage) {
+				const standalone = round.anchor === this && round.messages.size === 1;
 				// 最终回答开始后，当前组件恢复原生文本；它已完成的 thinking
 				// 留在上一轮摘要中，避免再次生成独立 Thought 行。
 				round.messages.delete(this);
@@ -1571,14 +1808,10 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 				round.detachedMessages.push(previousMessage);
 				roundByComponent.delete(this);
 				finishRound(round, message.timestamp);
-				return renderAssistantWithoutThinking(this, message);
-			}
-			if (round) {
-				// 围观态下 anchor 还挂着槽位卡，必须重绘才能收回。
-				endRound(round, true, message.timestamp);
-				roundByComponent.delete(this);
-				clearRoundAnchor(this);
-				return passThroughAssistant(this, message);
+				// 唯一成员也须脱离，否则静默期定时器会把旧正文写回最终答案。
+				return standalone
+					? passThroughAssistant(this, message)
+					: renderAssistantWithoutThinking(this, message);
 			}
 			if (activeRound) finishRound(activeRound, message.timestamp);
 			return renderAssistantWithoutThinking(this, message);
@@ -1591,7 +1824,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 				round = joinOrCreateRound(this, message);
 				roundByComponent.set(this, round);
 			}
-			round.messages.set(this, message);
+			setRoundMessage(round, this, message);
 			if (isUsableTimestamp(message.timestamp) && message.timestamp < round.startedAt) {
 				round.startedAt = message.timestamp;
 			}
@@ -1658,6 +1891,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		const result = patch.toolOriginalUpdateDisplay.call(this);
 		if (!patch.active) return result;
 		trackedToolComponents.add(this);
+		replay?.tools.set(id, this);
 		if (config.mode === "compact") syncTailForTool(id);
 		return result;
 	};
@@ -1683,6 +1917,8 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	patch.dispose = () => {
 		if (!patch.active) return;
 		patch.active = false;
+		invalidateScope?.restore();
+		invalidateScope = undefined;
 		if (roundToolExpansion?.markUserExpanded === markRoundToolUserExpanded) {
 			roundToolExpansion = undefined;
 		}
@@ -1719,29 +1955,49 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		for (const component of trackedToolComponents) component.expanded = globalExpanded;
 	};
 
+	const rebuild = (): void => {
+		if (config.mode === "compact")
+			replay = {
+				locations: new Map(),
+				rounds: new Set(),
+				collecting: true,
+				dirty: new Set(),
+				tools: collectToolsById(),
+			};
+		try {
+			resetRounds();
+			patch.assertAssistantOwnership();
+			if (config.mode !== "compact") hoveredAssistantComponent = undefined;
+			refreshTrackedComponents();
+			settleTrailingRound();
+			if (replay) {
+				replay.collecting = false;
+				for (const round of replay.dirty) {
+					try {
+						renderRound(round);
+					} catch {
+						// 与 refreshTrackedComponents 相同，旧组件不兼容不能打断余下历史。
+						unmountRoundTail(round);
+					}
+				}
+			}
+			sweepOrphanTails();
+			if (replay) placeCollectedTails(replay);
+		} finally {
+			replay = undefined;
+		}
+	};
+
 	return {
 		sync(ctx: any) {
 			if (!patch.active) return;
 			uiRef = ctx?.ui;
 			if (typeof ctx?.isIdle === "function") idleRef = () => ctx.isIdle() === true;
-			resetRounds();
-			// 始终保持补丁在链上：mode=on/off 走 passThrough，仍写入 lastMessage
-			// 与 tracked 集合，这样 /ccstyle 切回 compact 时不必 /reload。
-			patch.assertAssistantOwnership();
 			if (config.mode === "compact") syncGlobalExpanded(ctx);
-			else hoveredAssistantComponent = undefined;
-			refreshTrackedComponents();
-			sweepOrphanTails();
-			settleTrailingRound();
+			rebuild();
 		},
 		refresh() {
-			if (!patch.active) return;
-			resetRounds();
-			patch.assertAssistantOwnership();
-			if (config.mode !== "compact") hoveredAssistantComponent = undefined;
-			refreshTrackedComponents();
-			sweepOrphanTails();
-			settleTrailingRound();
+			if (patch.active) rebuild();
 		},
 		assertOwnership() {
 			if (!patch.active) return;
