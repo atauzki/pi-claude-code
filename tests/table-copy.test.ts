@@ -1,14 +1,24 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
+	AssistantMessageComponent,
+	initTheme,
+	ToolExecutionComponent,
+} from "@earendil-works/pi-coding-agent";
+import {
+	type Component,
 	Markdown,
 	stripTerminalSequences,
 	TuiAltScreen,
 	visibleWidth,
 } from "@earendil-works/pi-tui";
-import { normalizeConfig } from "../extensions/config/config.ts";
+import { config, normalizeConfig } from "../extensions/config/config.ts";
+import { installDottedParagraphs } from "../extensions/renderer/assistant-paragraphs.ts";
+import { installCompactMode } from "../extensions/renderer/compact-mode.ts";
 import {
 	createTableCopyNotifier,
 	installTableCopy,
@@ -16,6 +26,7 @@ import {
 	type TableCopyInstallation,
 	type TableCopyOptions,
 } from "../extensions/renderer/table-copy.ts";
+import { WriteExecutionMetadataStore } from "../extensions/renderer/tool/diff/write-execution.ts";
 import { withTranscriptScope } from "../extensions/renderer/transcript-scope.ts";
 import type { MarkdownMessageType } from "../extensions/utils/pi-type-compat.ts";
 
@@ -70,7 +81,7 @@ function markdown(
 	});
 }
 
-function click(component: Markdown, lines: string[], text: string, occurrence = 0) {
+function click(component: Markdown, lines: readonly string[], text: string, occurrence = 0) {
 	const plain = lines.map(stripTerminalSequences);
 	const rows = plain.flatMap((line, y) => (line.includes(text) ? [{ line, y }] : []));
 	const row = rows[occurrence];
@@ -108,7 +119,7 @@ function mouse(component: Markdown, type: "move" | "click", x: number, y: number
 	});
 }
 
-function actionPosition(lines: string[], label = "[Copy TSV]") {
+function actionPosition(lines: readonly string[], label = "[Copy TSV]") {
 	const y = lines.findIndex((line) => stripTerminalSequences(line).includes(label));
 	assert.ok(y >= 0);
 	const plain = stripTerminalSequences(lines[y]!);
@@ -317,8 +328,7 @@ test("clicks outside actions retain Pi behaviour and uninstall restores methods"
 	assert.doesNotMatch(component.render(80).join("\n"), /Copy TSV/);
 });
 
-test("fullscreen press and release reaches the real synthesized click path", async () => {
-	const copies: string[] = [];
+function fullscreenTui() {
 	const terminal = {
 		columns: 80,
 		rows: 40,
@@ -337,7 +347,12 @@ test("fullscreen press and release reaches the real synthesized click path", asy
 		setProgress: () => {},
 		setProgramStatus: () => {},
 	};
-	const tui = new TuiAltScreen(terminal, false, undefined, { copyOnSelect: false });
+	return new TuiAltScreen(terminal, false, undefined, { copyOnSelect: false });
+}
+
+test("fullscreen press and release reaches the real synthesized click path", async () => {
+	const copies: string[] = [];
+	const tui = fullscreenTui();
 	await withPatch(
 		async () => {
 			const component = markdown(TABLE);
@@ -367,6 +382,118 @@ test("fullscreen press and release reaches the real synthesized click path", asy
 		},
 		{ tui },
 	);
+});
+
+test("compact tool refresh preserves fullscreen table hover and click coordinates", async (t) => {
+	initTheme("dark");
+	const messages = readFileSync(
+		new URL("./fixtures/session-replay/review-2-6.jsonl", import.meta.url),
+		"utf8",
+	)
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line).message);
+	const message: AssistantMessage = messages.find(
+		(m) =>
+			m?.role === "assistant" && m.content.some((part: { id?: string }) => part.id === "demo-read"),
+	);
+	const call = message.content.find((part) => part.type === "toolCall" && part.id === "demo-read");
+	assert.ok(call?.type === "toolCall");
+	const tui = fullscreenTui();
+	const copies: string[] = [];
+	const previousMode = config.mode;
+	config.mode = "compact";
+	const compact = installCompactMode({ writeMetadata: new WriteExecutionMetadataStore() });
+	const disposeDotted = installDottedParagraphs();
+	const installation = installTableCopy({
+		tui,
+		paint,
+		copy: async (value) => {
+			copies.push(value);
+		},
+	});
+	const observeMouse = t.mock.method(
+		Markdown.prototype as Markdown & Required<Pick<Component, "handleMouse">>,
+		"handleMouse",
+	);
+	try {
+		let renderedWidth = 0;
+		const assistant = new AssistantMessageComponent(undefined, true, theme, "", 1, [
+			(source, context) => {
+				renderedWidth = context.availableWidth;
+				installation.noteSource(context);
+				return source;
+			},
+		]);
+		assistant.updateContent(message, true);
+		tui.addChild(assistant);
+		tui.start();
+		(tui as any).doRender();
+		const tool = new ToolExecutionComponent(
+			call.name,
+			call.id,
+			call.arguments,
+			{},
+			undefined,
+			tui,
+			process.cwd(),
+		);
+		tui.addChild(tool);
+		assistant.updateContent(message, false);
+		tool.markExecutionStarted();
+		tool.updateResult(
+			messages.find((m) => m?.toolCallId === call.id),
+			false,
+		);
+		(tui as any).doRender();
+
+		const lines = tui.getScreenLines().map(stripTerminalSequences);
+		assert.ok(
+			lines.some((line) => line.includes("●")),
+			"tool refresh keeps the dotted body",
+		);
+		const label = "[Copy TSV]";
+		const y = lines.findIndex((line) => line.includes(label));
+		assert.ok(y >= 0);
+		const start = visibleWidth(lines[y]!.slice(0, lines[y]!.indexOf(label)));
+		const end = start + visibleWidth(label);
+		const send = (x: number, button: number, suffix: "M" | "m") =>
+			(tui as any).handleViewportInput(`\x1b[<${button};${x + 1};${y + 1}${suffix}`);
+		const clickAt = (x: number) => {
+			send(x, 0, "M");
+			send(x, 0, "m");
+		};
+		clickAt(start - 1);
+		clickAt(end);
+		await settle();
+		assert.deepEqual(copies, [], "indent and gap are outside the action");
+		clickAt(end - 1);
+		await settle();
+		assert.deepEqual(copies, ["Task\tState\nAlpha\tReady\nBeta\tReady"]);
+		const click = observeMouse.mock.calls
+			.map((call) => call.arguments[0])
+			.find((event) => event.type === "click");
+		assert.equal(click?.width, renderedWidth, "the inner event uses the Markdown render width");
+		send(start, 35, "M");
+		(tui as any).doRender();
+		assert.ok(
+			tui.getScreenLines()[y]!.includes(paint("text", label)),
+			"hover repaints the dotted body",
+		);
+		send(start - 1, 35, "M");
+		(tui as any).doRender();
+		assert.ok(
+			tui.getScreenLines()[y]!.includes(paint("dim", label)),
+			"moving into the indent clears hover",
+		);
+	} finally {
+		tui.stop();
+		observeMouse.mock.restore();
+		installation.dispose();
+		disposeDotted();
+		compact.shutdown();
+		config.mode = previousMode;
+	}
 });
 
 test("copy success and failure are reported without changing the payload", async () => {

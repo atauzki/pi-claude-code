@@ -15,6 +15,10 @@ import {
 	highlightCodeSummary,
 } from "../extensions/renderer/tool/codemode.ts";
 import { CodemodeIoStore } from "../extensions/renderer/tool/codemode-io.ts";
+import {
+	formatCodemodeScriptOutput,
+	historicalCodemodeOutputs,
+} from "../extensions/renderer/tool/codemode-output.ts";
 import { printedCalls } from "../extensions/renderer/tool/codemode-script-order.ts";
 import { WriteExecutionMetadataStore } from "../extensions/renderer/tool/diff/index.ts";
 import { toolCallSummary } from "../extensions/renderer/tool/names.ts";
@@ -103,6 +107,54 @@ test("脚本输出：解析 Pi 合并后的编号文本与 console，保留普�
 	);
 	const fragment = '{"output":"not a complete object…';
 	assert.equal(codemodeOutputText({ content: [{ type: "text", text: fragment }] }), fragment);
+});
+
+test("含会被 Number 改写的数字时，脚本和 console 保留整项原文", () => {
+	for (const number of [
+		"9223372036854775807",
+		"0.123456789012345678901",
+		"-0",
+		"1e400",
+		"1e-400",
+	]) {
+		const raw = `[
+  {"value":${number}},
+  {"count":2}
+]`;
+		assert.equal(formatCodemodeScriptOutput(raw, false), raw);
+		assert.equal(
+			formatCodemodeScriptOutput(`<console_output>\n${raw}\n</console_output>`, false),
+			`Console:\n${raw}`,
+		);
+	}
+});
+
+test("历史 fulfilled 批次逐项回退，邻项仍按原逻辑格式化", () => {
+	const raw = '{"status":"fulfilled","value":{"id":9223372036854775807}}';
+	const batch = `==> text 1/2 <==\n${raw}\n==> text 2/2 <==\n{"status":"fulfilled","value":{"count":2}}`;
+	assert.deepEqual(
+		historicalCodemodeOutputs(
+			batch,
+			"await Promise.allSettled([tools.bash({command:'x'}),tools.read({path:'f'})]).then(rs=>rs.forEach(text));",
+			[{ name: "bash" }, { name: "read" }],
+		),
+		[raw, "count: 2"],
+	);
+});
+
+test("含大整数的整项只按原文去重，跳过压紧和嵌套匹配", () => {
+	const raw = '[ {"status":"fulfilled","value":{"id":9007199254740993}} ]';
+	const seen: string[] = [];
+	const output = formatCodemodeScriptOutput(raw, false, (source) => {
+		seen.push(source);
+		return source === '{"id":9007199254740992}';
+	});
+	assert.deepEqual(seen, [raw]);
+	assert.equal(output, raw);
+	assert.equal(
+		formatCodemodeScriptOutput(raw, false, (source) => source === raw),
+		"",
+	);
 });
 
 test("脚本输出：乱序返回的子调用按 ID 归位，恢复会话后仍显示", () => {
@@ -591,6 +643,34 @@ test("展开正文：历史记录显示输入字段和已保存的错误，脚�
 			"",
 			"Full output: C:\\tmp\\out.txt",
 		].join("\n"),
+	);
+});
+
+test("历史推断的失败正文只在保存、实时和 call.error 都缺失时使用", () => {
+	const code = "await Promise.allSettled([tools.read({path:'f'})]).then(rs=>rs.forEach(text));";
+	const replay = (error?: string, saved?: string, live?: string) =>
+		codemodeExpandedBody(
+			{
+				content: [
+					{ type: "text", text: HEADER },
+					{ type: "text", text: '{"status":"rejected","reason":{}}' },
+				],
+				details: {
+					calls: [call({ name: "read", status: "error", error })],
+					ccstyleCallOutputs: { "c/1": { output: saved } },
+				},
+			},
+			live === undefined ? undefined : new Map([["c/1", { input: "f", output: live }]]),
+			false,
+			code,
+		);
+	assert.match(replay(), /status: rejected/);
+	assert.match(replay("call failed"), /Error: call failed$/);
+	assert.match(replay("call failed", "saved failure"), /Error: saved failure$/);
+	assert.match(replay("call failed", "saved failure", "live failure"), /Error: live failure$/);
+	assert.match(
+		replay("call failed", "saved failure\n… (output truncated)"),
+		/saved failure\n +… \(output truncated\)$/,
 	);
 });
 

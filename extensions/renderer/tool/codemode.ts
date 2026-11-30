@@ -507,6 +507,7 @@ export function codemodeExpandedBody(
 				? (ordered?.[index] ?? savedOutput)
 				: (savedOutput ?? ordered?.[index]));
 		const output =
+			(status === "error" && (savedOutput || error)) ||
 			captured ||
 			error ||
 			(captured === ""

@@ -21,6 +21,16 @@ const BASH_RESULT_KEYS = new Set([
 	"full_output_error",
 ]);
 
+/** Fall back to the original item before formatting or hashing would rewrite a number. */
+function parseOutputJson(raw: string): unknown {
+	return JSON.parse(raw, (_key, value, context?: { source?: string }) => {
+		if (typeof value === "number" && String(value) !== context?.source) {
+			throw new RangeError("JSON number would change when rendered");
+		}
+		return value;
+	});
+}
+
 export function formatBashOutput(value: unknown): string | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 	const fields = value as Record<string, unknown>;
@@ -103,16 +113,27 @@ function removeToolResults(value: unknown, take: TakeOutput, depth = 0): unknown
 const COMMAND_HEADING = /^(?:[-=#]{2,}\s|Command:\s)/i;
 
 /** A raw line or a truncated JSON fragment stays text. */
-function formatItem(raw: string, take?: TakeOutput): string {
+function formatItem(raw: string, take?: TakeOutput, consoleBlock = false): string {
 	const trimmed = raw.trim();
 	let value: unknown;
 	if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
 		try {
-			value = JSON.parse(trimmed);
-		} catch {
+			value = parseOutputJson(trimmed);
+		} catch (error) {
+			if (error instanceof RangeError) return take?.(raw, raw) ? "" : raw;
 			// Plain text can still be matched by its original contents.
 		}
 	}
+	const display = formatParsedItem(raw, value, take);
+	if (!consoleBlock || !display || !raw.includes("\n")) return display;
+	return raw
+		.split("\n")
+		.map((line) => formatItem(line, take))
+		.filter(Boolean)
+		.join("\n");
+}
+
+function formatParsedItem(raw: string, value: unknown, take?: TakeOutput): string {
 	const display = value === undefined ? raw : formatValue(value, 0);
 	if (!take) return display;
 	if (take(raw, display)) return "";
@@ -168,7 +189,7 @@ export function historicalCodemodeOutputs(
 			if (name !== "bash" && projection !== "settled") return formatItem(item);
 			let value: unknown;
 			try {
-				value = JSON.parse(item);
+				value = parseOutputJson(item);
 			} catch {
 				return item;
 			}
@@ -246,14 +267,7 @@ export function formatCodemodeScriptOutput(
 	if (logStart && logClose) {
 		sections.push(formatTextItems(output.slice(0, logStart.index).trimEnd(), take));
 		const logText = output.slice(logStart.index + logStart[0].length, logClose.index).trimEnd();
-		const keptLogs =
-			formatItem(logText, take) === ""
-				? ""
-				: logText
-						.split("\n")
-						.map((line) => formatItem(line, take))
-						.filter(Boolean)
-						.join("\n");
+		const keptLogs = formatItem(logText, take, true);
 		if (keptLogs) sections.push(`Console:\n${keptLogs}`);
 		sections.push(output.slice(logClose.index + logClose[0].length).trimStart());
 	} else {

@@ -637,7 +637,8 @@ export function createCcstyleTool(
 				if (expanded) {
 					return renderExpandedToolResult(
 						codemodeExpandedBody(
-							result,
+							// Pi passes content/details here; the replay message also carries full child args.
+							{ ...result, nestedCalls: result?.nestedCalls ?? context?.result?.nestedCalls },
 							codemodeIo?.getCalls(context?.toolCallId),
 							Boolean(options?.isPartial),
 							context?.args?.code,

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -277,6 +277,36 @@ test("git poller: one-shot mode publishes once and ignores refresh requests", as
 	} finally {
 		stop();
 	}
+});
+
+test("git poller: cwd 不存在时每轮采集使用独立信号，空闲时 stop 不取消已结束的轮次", async (t) => {
+	const dir = mkdtempSync(join(tmpdir(), "statusline-missing-cwd-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const rounds: { signal?: AbortSignal; result: Promise<GitSnapshot> }[] = [];
+	const seen: GitSnapshot[] = [];
+	const stop = startGitPoller(
+		join(dir, "missing"),
+		(value) => seen.push(value),
+		30_000,
+		undefined,
+		(cwd, signal) => {
+			const result = collectGitStatus(cwd, signal);
+			rounds.push({ signal, result });
+			return result;
+		},
+	);
+	t.after(stop);
+	for (let i = 0; i < 5; i++) {
+		if (i > 0) stop.refreshIfIdle();
+		assert.equal(rounds.length, i + 1);
+		const round = rounds[i];
+		assert.ok(round.signal);
+		assert.deepEqual(await round.result, EMPTY_GIT_SNAPSHOT);
+	}
+	assert.equal(new Set(rounds.map((round) => round.signal)).size, rounds.length);
+	stop();
+	assert.ok(rounds.every((round) => round.signal?.aborted === false));
+	assert.deepEqual(seen, []);
 });
 
 test("git poller: stop aborts a pending collection and drops its result", async () => {

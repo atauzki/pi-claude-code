@@ -11,7 +11,13 @@
  * mode=off 时反向还原；compact 摘要行非 Markdown 子节点，不受影响。
  */
 import { AssistantMessageComponent } from "@earendil-works/pi-coding-agent";
-import { Markdown, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import {
+	type Component,
+	Markdown,
+	type TuiMouseEvent,
+	truncateToWidth,
+	visibleWidth,
+} from "@earendil-works/pi-tui";
 import { getAssistantMessagePrototype } from "../compat/pi-internals.ts";
 import { config } from "../config/config.ts";
 import { hasVisibleText, stripAnsi } from "../utils/ansi-text.ts";
@@ -29,6 +35,10 @@ type MarkdownTransformOption = NonNullable<ConstructorParameters<typeof Markdown
 /** 圆点前缀占 3 可见列，续行缩进与之对齐。 */
 export const DOTTED_PREFIX = " ● ";
 export const DOTTED_INDENT = "   ";
+
+function normalizedWidth(width: number): number {
+	return Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
+}
 
 /** 列表符归一 `-`：保留主题原有着色，只换首个可见标记字形。 */
 function dashListBullet(marker: string, fallback?: (marker: string) => string): string {
@@ -108,15 +118,25 @@ export class DottedParagraph {
 		);
 	}
 
+	handleMouse(event: TuiMouseEvent) {
+		const width = normalizedWidth(event.width) - DOTTED_PREFIX.length;
+		const x = event.x - DOTTED_PREFIX.length;
+		// 移入缩进时也让 Markdown 清除 hover；点击只分发到实际内容区。
+		if (width <= 0 || (event.type !== "move" && (x < 0 || x >= width))) return;
+		const result = (this.inner as Component).handleMouse?.({ ...event, x, width });
+		if (result?.render) this.cachedLines = undefined;
+		return result;
+	}
+
 	render(width: number): string[] {
 		if (this.cachedLines && this.cachedWidth === width) return this.cachedLines;
-		const safeWidth = Number.isFinite(width) ? Math.max(0, Math.floor(width)) : 0;
-		if (safeWidth <= DOTTED_PREFIX.length) {
+		const safeWidth = normalizedWidth(width);
+		const contentWidth = safeWidth - DOTTED_PREFIX.length;
+		if (contentWidth <= 0) {
 			this.cachedWidth = width;
 			this.cachedLines = [truncateToWidth(DOTTED_PREFIX.trim(), safeWidth)];
 			return this.cachedLines;
 		}
-		const contentWidth = safeWidth - DOTTED_PREFIX.length;
 		const lines = this.inner.render(contentWidth);
 		// 纯代码段落：首个有意义行是 ╭ 框顶，点打在段首；
 		// 否则点留在首个非框线文本行，代码框不打点。

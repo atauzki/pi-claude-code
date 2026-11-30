@@ -193,9 +193,9 @@ export function startGitPoller(
 	collect: (cwd: string, signal?: AbortSignal) => Promise<GitSnapshot> = collectGitStatus,
 	{ once = false }: { once?: boolean } = {},
 ): GitPoller {
-	const controller = new AbortController();
 	let stopped = false;
-	let inFlight = false;
+	// execFile 启动失败时可能留下 abort 监听器，信号只在本轮采集内共享。
+	let active: AbortController | null = null;
 	let timer: ReturnType<typeof setTimeout> | null = null;
 	let delay = intervalMs;
 	let lastKey = "";
@@ -217,7 +217,7 @@ export function startGitPoller(
 
 	const tick = async () => {
 		timer = null;
-		if (stopped || inFlight) {
+		if (stopped || active !== null) {
 			schedule();
 			return;
 		}
@@ -227,9 +227,9 @@ export function startGitPoller(
 			timer = null;
 			return;
 		}
-		inFlight = true;
+		active = new AbortController();
 		try {
-			const snapshot = await collect(cwd, controller.signal);
+			const snapshot = await collect(cwd, active.signal);
 			if (stopped) return;
 			if (!probeAlive()) {
 				stopped = true;
@@ -251,7 +251,7 @@ export function startGitPoller(
 		} catch {
 			delay = Math.min(MAX_GIT_POLL_INTERVAL_MS, Math.max(intervalMs, delay * 2));
 		} finally {
-			inFlight = false;
+			active = null;
 		}
 		schedule();
 	};
@@ -261,7 +261,7 @@ export function startGitPoller(
 		stopped = true;
 		if (timer) clearTimeout(timer);
 		timer = null;
-		controller.abort();
+		active?.abort();
 	};
 	/** 有待执行的定时拍则提前到现在（采集中时 tick 内部顺延，不丢弃）。 */
 	const refresh = () => {
@@ -274,7 +274,7 @@ export function startGitPoller(
 	};
 	/** 仅完全空闲（无待采定时器、无采集中任务）才立即采一次，否则丢弃。 */
 	const refreshIfIdle = () => {
-		if (stopped || inFlight || timer === null) return;
+		if (stopped || active !== null || timer === null) return;
 		clearTimeout(timer);
 		timer = null;
 		void tick();
