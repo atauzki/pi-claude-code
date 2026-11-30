@@ -4,6 +4,7 @@ import { initTheme, ToolExecutionComponent } from "@earendil-works/pi-coding-age
 
 import { config } from "../extensions/config/config.ts";
 import { installDefaultMode } from "../extensions/renderer/default-mode.ts";
+import claudeCodeStyleExtension from "../extensions/renderer/index.ts";
 import {
 	codemodeCollapsedLines,
 	codemodeExpandedBody,
@@ -13,8 +14,11 @@ import {
 	createCodemodeResultComponent,
 	highlightCodeSummary,
 } from "../extensions/renderer/tool/codemode.ts";
+import { CodemodeIoStore } from "../extensions/renderer/tool/codemode-io.ts";
+import { printedCalls } from "../extensions/renderer/tool/codemode-script-order.ts";
 import { WriteExecutionMetadataStore } from "../extensions/renderer/tool/diff/index.ts";
 import { toolCallSummary } from "../extensions/renderer/tool/names.ts";
+import { refreshTranscriptComponent } from "../extensions/renderer/transcript-refresh.ts";
 
 initTheme("dark");
 
@@ -37,6 +41,7 @@ const result = (over: Record<string, unknown> = {}, calls: unknown[] = [call()])
 		{ type: "text", text: "--- grep ---\nnames.ts" },
 	],
 	details: { calls },
+	isError: false,
 	...over,
 });
 
@@ -46,6 +51,325 @@ test("输出正文：脚本头只切整块，折叠摘要不再多算 3 行", ()
 	// 头与正文同一块时不切（与 pi 原生一致，头始终是独立 content 块）
 	const glued = { content: [{ type: "text", text: `${HEADER}--- grep ---` }] };
 	assert.equal(codemodeOutputLineCount(glued), 4);
+});
+
+test("脚本输出：bash 结果还原命令正文和退出信息，JSON 不进入展开卡片", () => {
+	const output = result({
+		content: [
+			{ type: "text", text: HEADER },
+			{
+				type: "text",
+				text: JSON.stringify({
+					output: "first line\n\x1b[31msecond line\x1b[0m\n",
+					truncated: true,
+					exit_code: 2,
+					wall_time_seconds: 0.2,
+					full_output_path: "/tmp/command-output.txt",
+				}),
+			},
+		],
+	});
+	const body =
+		"[exit code 2]\n[output truncated]\nFull output: /tmp/command-output.txt\nfirst line\nsecond line";
+	assert.equal(codemodeOutputText(output), body);
+	assert.equal(codemodeOutputLineCount(output), 5);
+	assert.ok(codemodeExpandedBody(output).endsWith(`Script output:\n${body}`));
+});
+
+test("脚本输出：解析 Pi 合并后的编号文本与 console，保留普通文本和脚本错误", () => {
+	const output = result({
+		content: [
+			{ type: "text", text: HEADER.replace("completed", "failed") },
+			{
+				type: "text",
+				text: [
+					"==> text 1/2 <==",
+					"[notes] ordinary text",
+					"==> text 2/2 <==",
+					JSON.stringify({ files: ["one.ts", "two.ts"], nested: { ok: true } }),
+					"<console_output>",
+					JSON.stringify({ count: 2 }),
+					"log text",
+					"</console_output>",
+					"Script error:",
+					"Error: boom",
+				].join("\n"),
+			},
+		],
+	});
+	assert.equal(
+		codemodeOutputText(output),
+		"[notes] ordinary text\n\nfiles:\n  - one.ts\n  - two.ts\nnested:\n  ok: true\n\nConsole:\ncount: 2\nlog text\n\nScript error:\nError: boom",
+	);
+	const fragment = '{"output":"not a complete object…';
+	assert.equal(codemodeOutputText({ content: [{ type: "text", text: fragment }] }), fragment);
+});
+
+test("脚本输出：乱序返回的子调用按 ID 归位，恢复会话后仍显示", () => {
+	const store = new CodemodeIoStore();
+	const parent = { toolName: "codemode", toolCallId: "c" };
+	store.start({ ...parent, type: "tool_execution_start", args: {} });
+	const entries = ["alpha", "beta"].map((text, i) => ({
+		id: `c/${i + 1}`,
+		command: `echo ${text}`,
+		result: { output: `${text}\n`, exit_code: 0, truncated: false, wall_time_seconds: 0.1 },
+	}));
+	for (const entry of entries) {
+		store.start({
+			type: "tool_execution_start",
+			toolName: "bash",
+			toolCallId: entry.id,
+			parentToolCallId: "c",
+			args: { command: entry.command },
+		});
+	}
+	for (const entry of [...entries].reverse()) {
+		store.end({
+			type: "tool_execution_end",
+			toolName: "bash",
+			toolCallId: entry.id,
+			parentToolCallId: "c",
+			isError: false,
+			result: { content: [], structuredContent: entry.result },
+		});
+	}
+	const script = [
+		...entries.toReversed().map((entry) => ({ status: "fulfilled", value: entry.result })),
+		{ summary: "keep me" },
+	];
+	const original = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{ type: "text", text: JSON.stringify(script) },
+			],
+		},
+		entries.map((entry) =>
+			call({ id: entry.id, name: "bash", args: JSON.stringify({ command: entry.command }) }),
+		),
+	);
+	const saved = store.save({
+		...parent,
+		type: "tool_result",
+		input: {},
+		content: [],
+		details: original.details,
+		isError: false,
+	});
+	assert.ok(saved);
+	const live = codemodeExpandedBody(original, store.getCalls(parent.toolCallId));
+	store.clear();
+	const restored = codemodeExpandedBody(JSON.parse(JSON.stringify({ ...original, ...saved })));
+	assert.equal(restored, live);
+	assert.match(
+		restored,
+		/Input: command: echo alpha\n {2}Output: alpha[\s\S]*Input: command: echo beta\n {2}Output: beta/,
+	);
+	assert.equal(restored.split("Script output:\n")[1], "-\n  summary: keep me");
+});
+
+test("脚本输出：旧记录有明确命令标题时可归位，其余文字保持原位", () => {
+	const body = codemodeExpandedBody(
+		result(
+			{
+				content: [
+					{ type: "text", text: HEADER },
+					{ type: "text", text: "script note\n--- echo beta ---\nbeta\n--- echo alpha ---\nalpha" },
+				],
+			},
+			[
+				call({ id: "c/1", name: "bash", args: '{"command":"echo alpha"}' }),
+				call({ id: "c/2", name: "bash", args: '{"command":"echo beta"}' }),
+			],
+		),
+	);
+	assert.match(
+		body,
+		/Input: command: echo alpha\n {2}Output: alpha[\s\S]*Input: command: echo beta\n {2}Output: beta/,
+	);
+	assert.equal(body.split("Script output:\n")[1], "script note");
+});
+
+test("脚本输出：按源码确认顺序后才拆分旧版 Bash fulfilled 批次", () => {
+	const calls = [
+		call({ name: "bash", args: '{"command":"first"}' }),
+		call({ id: "c/2", name: "bash", args: '{"command":"second"}' }),
+	];
+	const items = ["first", "second"].map(
+		(label, i) =>
+			`==> text ${i + 1}/2 <==\n${JSON.stringify({
+				status: "fulfilled",
+				value: {
+					output: `${label} stdout\n${label.repeat(1_900)}\n`,
+					exit_code: 0,
+					truncated: false,
+					wall_time_seconds: 0.1,
+				},
+			})}`,
+	);
+	const recorded = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{ type: "text", text: items.join("\n") },
+			],
+		},
+		calls,
+	);
+	assert.ok(items.join("\n").length > 16_384);
+	const code =
+		"await Promise.allSettled([tools.bash({command:`first`,timeout:20}), tools.bash({command:`second`,timeout:20})]).then(r=>r.forEach(text));";
+	const recovered = codemodeExpandedBody(recorded, undefined, false, code);
+	assert.match(
+		recovered,
+		/Input: command: first\n {2}Output:\n {4}first stdout[\s\S]*Input: command: second\n {2}Output:\n {4}second stdout/,
+	);
+	assert.doesNotMatch(recovered, /Script output:|output unavailable/);
+
+	const reordered = codemodeExpandedBody(
+		recorded,
+		undefined,
+		false,
+		code.replace("r.forEach", "r.reverse().forEach"),
+	);
+	assert.match(reordered, /Output: \(output unavailable\)[\s\S]*Script output:/);
+	const mismatchedIds = result({ content: recorded.content }, [...calls].reverse());
+	assert.match(codemodeExpandedBody(mismatchedIds, undefined, false, code), /output unavailable/);
+});
+
+test("脚本输出：旧记录恢复串行工具与命令数组打印的 stdout", () => {
+	const code =
+		"text(await tools.TaskGet({taskId:'1'})); const cmds=[String.raw`first`, `second`]; await Promise.allSettled(cmds.map(command=>tools.bash({command,timeout:20}))).then(rs=>rs.forEach(r=>text(r.value?.output ?? r)));";
+	const recorded = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{
+					type: "text",
+					text: '==> text 1/3 <==\nTask #1\n==> text 2/3 <==\n{"literal":true}\n==> text 3/3 <==\nsecond stdout',
+				},
+			],
+		},
+		[
+			call({ name: "TaskGet", args: '{"taskId":"1"}' }),
+			call({ id: "c/2", name: "bash", args: '{"command":"first"}' }),
+			call({ id: "c/3", name: "bash", args: '{"command":"second"}' }),
+		],
+	);
+	const body = codemodeExpandedBody(recorded, undefined, false, code);
+	assert.match(
+		body,
+		/Output: Task #1[\s\S]*Output: \{"literal":true\}[\s\S]*Output: second stdout/,
+	);
+	assert.doesNotMatch(body, /Script output:|output unavailable/);
+	assert.match(
+		codemodeExpandedBody(
+			recorded,
+			undefined,
+			false,
+			code.replace("cmds.map", "cmds.reverse().map"),
+		),
+		/Script output:/,
+	);
+});
+
+test("脚本输出：并行创建任务的结果按唯一标题匹配", () => {
+	const code =
+		"await Promise.all(subjects.map(async subject=>text(await tools.TaskCreate({subject}))));";
+	const raw =
+		"==> text 1/2 <==\nTask #2 created successfully: second\n==> text 2/2 <==\nTask #1 created successfully: first";
+	const recorded = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{ type: "text", text: raw },
+			],
+			nestedCalls: {
+				calls: [
+					{ id: "c/1", arguments: { subject: "first" } },
+					{ id: "c/2", arguments: { subject: "second" } },
+				],
+			},
+		},
+		[call({ name: "TaskCreate" }), call({ id: "c/2", name: "TaskCreate" })],
+	);
+	const body = codemodeExpandedBody(recorded, undefined, false, code);
+	assert.match(
+		body,
+		/Input: subject: first\n {2}Output: Task #1[^\n]*\n[\s\S]*Input: subject: second\n {2}Output: Task #2/,
+	);
+	assert.doesNotMatch(body, /Script output:|output unavailable/);
+});
+
+test("脚本输出：旧记录按 for…of 的打印顺序匹配任务数组和追加调用", () => {
+	const code = `// @options: {"timeout_ms":40000}
+const root = 'src/';
+const files = [[root + 'one.ts', 1], [root + 'two.ts', 2]];
+const jobs = files.map(([path, offset]) => tools.read({path, offset}));
+jobs.push(tools.bash({command:'echo third'}));
+for (const r of await Promise.allSettled(jobs)) text(r.value ?? String(r.reason));`;
+	assert.deepEqual(printedCalls(code, 3), [
+		{ name: "read", projection: "value" },
+		{ name: "read", projection: "value" },
+		{ name: "bash", projection: "value" },
+	]);
+	assert.equal(
+		printedCalls(code.replace("allSettled(jobs)", "allSettled(jobs.reverse())"), 3),
+		undefined,
+	);
+	assert.equal(
+		printedCalls(
+			"const jobs = [tools.read({path:'one'}), tools.read({path:'two'})]; for (const r of await Promise.allSettled(jobs)) text(r.value ?? r.reason); text('summary');",
+			2,
+		),
+		undefined,
+	);
+});
+
+test("重载工具卡：先构建的原生工具切换到配对后的展开视图", () => {
+	const previousMode = config.mode;
+	const tool = new ToolExecutionComponent(
+		"codemode",
+		"c",
+		{ code: "const r = await tools.read({path:'first.txt'}); text(r);" },
+		{},
+		undefined,
+		{ theme, requestRender() {}, setStatus() {} } as any,
+		process.cwd(),
+	);
+	tool.updateResult(
+		result(
+			{
+				content: [
+					{ type: "text", text: HEADER },
+					{ type: "text", text: "saved read output" },
+				],
+			},
+			[call({ name: "read", args: '{"path":"first.txt"}' })],
+		),
+	);
+	const native = tool.render(120).join("\n");
+	assert.match(native, /saved read output/);
+	assert.doesNotMatch(native, /Output: saved read output/);
+	config.mode = "on";
+	const hooks = installDefaultMode(new WriteExecutionMetadataStore());
+	try {
+		refreshTranscriptComponent(tool);
+		tool.setExpanded(true);
+		assert.match(
+			tool
+				.render(120)
+				.join("\n")
+				.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""),
+			/Output: saved read output/,
+		);
+		config.mode = "off";
+		refreshTranscriptComponent(tool);
+		assert.match(tool.render(120).join("\n"), /saved read output/);
+	} finally {
+		hooks.shutdown();
+		config.mode = previousMode;
+	}
 });
 
 /** 汇总行是片段用 ` · ` 拼的，测试里拼回字符串更好读。 */
@@ -222,7 +546,7 @@ test("汇总片段：宽度不够时从尾部丢，不断词", () => {
 	assert.equal(lines.at(-1), " └ 2 calls · 1 failed · click to show more");
 });
 
-test("展开正文：全部子调用（含错误）+ 去头输出 + 全量输出路径", () => {
+test("展开正文：历史记录显示输入字段和已保存的错误，脚本输出单独列出", () => {
 	const body = codemodeExpandedBody({
 		content: [
 			{ type: "text", text: HEADER },
@@ -241,21 +565,109 @@ test("展开正文：全部子调用（含错误）+ 去头输出 + 全量输出
 			],
 			fullOutputPath: "C:\\tmp\\out.txt",
 		},
+		nestedCalls: {
+			calls: [{ id: "c/1", arguments: { path: "src/", pattern: "mcp", glob: "*.ts" } }],
+		},
 	});
 	assert.equal(
 		body,
 		[
-			'ffgrep {"pattern":"mcp","path":"src/"} 31ms',
-			'fffind {"pattern":"mcp"} 31ms',
+			"✓ ffgrep 31ms",
+			"  Input:",
+			"    path: src/",
+			"    pattern: mcp",
+			"    glob: *.ts",
+			"  Output: (output unavailable)",
+			"",
+			"✗ fffind 31ms",
+			"  Input: pattern: mcp",
+			"  Error:",
 			"    boom",
 			"    bang",
 			"",
+			"Script output:",
 			"--- grep ---",
 			"names.ts",
 			"",
 			"Full output: C:\\tmp\\out.txt",
 		].join("\n"),
 	);
+});
+
+test("展开工具卡：并行子调用按 ID 配对输入输出，脚本未打印的结果也可见", async () => {
+	const previousMode = config.mode;
+	const handlers = new Map<string, (event: any, ctx: any) => unknown>();
+	claudeCodeStyleExtension(
+		{
+			registerCommand() {},
+			registerShortcut() {},
+			on(name: string, handler: (event: any, ctx: any) => unknown) {
+				handlers.set(name, handler);
+			},
+		} as any,
+		{ mode: "on" },
+	);
+	const ui = { theme, requestRender() {}, setStatus() {} };
+	const ctx = { mode: "tui", hasUI: true, ui };
+	const emit = (name: string, fields: Record<string, unknown> = {}) =>
+		handlers.get(name)?.({ type: name, ...fields }, ctx);
+	const parent = { toolName: "codemode", toolCallId: "c" };
+	const first = { toolName: "read", toolCallId: "c/1", parentToolCallId: "c" };
+	const second = { ...first, toolCallId: "c/2" };
+	try {
+		await emit("session_start");
+		const tool = new ToolExecutionComponent(
+			parent.toolName,
+			parent.toolCallId,
+			{ code: "return 1" },
+			{},
+			undefined,
+			ui as any,
+			process.cwd(),
+		);
+		const render = () =>
+			tool
+				.render(100)
+				.join("\n")
+				.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+		const completed = (child: typeof first) =>
+			call({ id: child.toolCallId, name: child.toolName, args: "{}" });
+		await emit("tool_execution_start", { ...parent, args: {} });
+		tool.markExecutionStarted();
+		tool.setExpanded(true);
+		await emit("tool_execution_start", { ...first, args: { path: "first.txt" } });
+		await emit("tool_execution_start", { ...second, args: { path: "second.txt" } });
+		await emit("tool_execution_end", {
+			...second,
+			result: { content: [{ type: "text", text: "second read failed" }] },
+			isError: true,
+		});
+		const failed = { ...completed(second), status: "error", error: "short error preview" };
+		tool.updateResult(
+			result({ content: [] }, [
+				call({ id: "c/?", name: "read", args: '{"path":"first.txt"}', status: "running" }),
+				failed,
+			]),
+			true,
+		);
+		assert.match(render(), /Input: path: first\.txt\s+Output: Running…/);
+		assert.match(render(), /Input: path: second\.txt\s+Error: second read failed/);
+		await emit("tool_execution_end", {
+			...first,
+			result: { content: [{ type: "text", text: "first body" }] },
+			isError: false,
+		});
+		const final = result({ content: [{ type: "text", text: HEADER }] }, [completed(first), failed]);
+		await emit("tool_execution_end", { ...parent, result: final, isError: false });
+		tool.updateResult(final);
+		assert.match(
+			render(),
+			/Input: path: first\.txt\s+Output: first body[\s\S]*Input: path: second\.txt\s+Error: second read failed/,
+		);
+	} finally {
+		await emit("session_shutdown");
+		config.mode = previousMode;
+	}
 });
 
 test("运行中同样只列最近 8 条", () => {

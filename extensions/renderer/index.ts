@@ -46,6 +46,7 @@ import {
 } from "./mouse/sticky-prompt.ts";
 import { installStreamThrottle } from "./stream-throttle.ts";
 import { setCodeBlockTheme } from "./tool/code-block.ts";
+import { CodemodeIoStore } from "./tool/codemode-io.ts";
 import { installWriteOverride, WriteExecutionMetadataStore } from "./tool/diff/index.ts";
 import { prewarmShikiHighlight } from "./tool/diff/shiki-highlight.ts";
 import { installToolGrouping, type ToolGroupingHooks } from "./tool/grouping.ts";
@@ -141,6 +142,7 @@ export default function (
 	// 可选 override：集成测试不依赖用户全局配置。
 	if (configOverride) setConfig(normalizeConfig({ ...config, ...configOverride }));
 	const writeExecutionMetadata = new WriteExecutionMetadataStore();
+	const codemodeIo = new CodemodeIoStore();
 	const mouseOwner = {};
 	let installation:
 		| {
@@ -196,7 +198,7 @@ export default function (
 		installStickyPromptPatches();
 		// fullscreen 选区复制：剥掉树线/代码框/展开提示（/ccstyle 里可关）。
 		installCleanCopy();
-		const defaultMode = installDefaultMode(writeExecutionMetadata);
+		const defaultMode = installDefaultMode(writeExecutionMetadata, codemodeIo);
 		const toolGrouping = installToolGrouping(() => config.mode === "on");
 		const compactMode = installCompactMode({
 			query: compactThinking as CompactThinkingQuery | undefined,
@@ -334,7 +336,10 @@ export default function (
 		if (role === "user" || role === "assistant" || role === "custom") noteNewTranscriptItem();
 	});
 
+	pi.on("tool_result", (event) => codemodeIo.save(event));
+
 	pi.on("tool_execution_end", async (event) => {
+		codemodeIo.end(event);
 		retireLiveToolCall(event?.toolCallId);
 		if (config.mode !== "compact") return;
 		// Agent 等工具收尾后延迟刷新，让 compact-thinking 先落最终态。
@@ -345,6 +350,7 @@ export default function (
 	});
 
 	pi.on("session_start", async (_event, ctx) => {
+		codemodeIo.clear();
 		// 配置文件损坏时启动 toast 一次（消费即清，修好后不再打扰）。
 		try {
 			const loadError = consumeConfigLoadError();
@@ -457,7 +463,8 @@ export default function (
 		});
 	});
 
-	pi.on("tool_execution_start", async (_event, ctx) => {
+	pi.on("tool_execution_start", async (event, ctx) => {
+		codemodeIo.start(event);
 		installation?.toolGrouping.setTheme(ctx.ui.theme);
 		setCodeBlockTheme(ctx.ui.theme);
 		noteNewTranscriptItem();
@@ -479,6 +486,7 @@ export default function (
 	pi.on("session_shutdown", async () => {
 		cancelDeferredSessionWork();
 		writeExecutionMetadata.clear();
+		codemodeIo.clear();
 		// 会话结束就清空，不能等 installation 早退判断；残留的 id 会让下一会话误转。
 		clearLiveToolCalls();
 		// 鼠标交互独立于渲染层：fullscreen 下 installation 为 undefined，

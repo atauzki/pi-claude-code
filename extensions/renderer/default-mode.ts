@@ -21,6 +21,7 @@ import {
 } from "../utils/patch-keys.ts";
 import { isToolCallHovered } from "./mouse/hover.ts";
 import { createCcstyleTool } from "./tool/ccstyle-tool.ts";
+import type { CodemodeIoStore } from "./tool/codemode-io.ts";
 import type { WriteExecutionMetadataStore } from "./tool/diff/index.ts";
 import { getMessageDisplayTheme } from "./tool/message-display.ts";
 import { isLiveToolCall, toolCardBgSlot } from "./tool/tool-state.ts";
@@ -95,14 +96,23 @@ type ToolExpandedBackgroundPatch = {
 	dispose: () => void;
 };
 
-function syncToolShell(component: any, shell: "default" | "self"): void {
-	const target = shell === "self" ? component.selfRenderContainer : toolContentBox(component);
+function syncToolShell(component: any, shell: "default" | "self" | "native"): void {
+	const target =
+		shell === "native"
+			? (component.contentTextRegion ?? component.contentText)
+			: shell === "self"
+				? component.selfRenderContainer
+				: toolContentBox(component);
 	const children = toolChildren(component);
 	if (!target || !children) return;
 	const candidates = new Set(
-		[component.contentText, toolContentBox(component), component.selfRenderContainer].filter(
-			Boolean,
-		),
+		[
+			component.contentText,
+			// Replay mounts the native mouse region when the tool has no definition yet.
+			component.contentTextRegion,
+			toolContentBox(component),
+			component.selfRenderContainer,
+		].filter(Boolean),
 	);
 	const indexes = children
 		.map((child: any, index: number) => (candidates.has(child) ? index : -1))
@@ -225,6 +235,7 @@ function toolPaintMatches(hit: ToolPaintHit, tool: any, width: number): boolean 
 
 function installGlobalToolRendering(
 	writeExecutionMetadata: WriteExecutionMetadataStore,
+	codemodeIo?: CodemodeIoStore,
 ): GlobalToolRenderPatch | undefined {
 	const prototype = getToolExecutionPrototype();
 	if (!prototype) return undefined;
@@ -250,7 +261,7 @@ function installGlobalToolRendering(
 		active: true,
 		mode: () => config.mode,
 		wrap: (tool: any, toolName: string) =>
-			createCcstyleTool(tool, writeExecutionMetadata, toolName),
+			createCcstyleTool(tool, writeExecutionMetadata, toolName, codemodeIo),
 		byDefinition: new WeakMap(),
 		byName: new Map(),
 		downstream,
@@ -264,7 +275,9 @@ function installGlobalToolRendering(
 	patch.installed = {
 		hasRendererDefinition: function (this: any, ...args: any[]) {
 			if (patch.active && shouldGloballyStyleTool(this, patch)) return true;
-			return patch.downstream.hasRendererDefinition.apply(this, args);
+			const nativeRenderer = patch.downstream.hasRendererDefinition.apply(this, args);
+			if (patch.active && !nativeRenderer) syncToolShell(this, "native");
+			return nativeRenderer;
 		},
 		getRenderShell: function (this: any, ...args: any[]) {
 			if (!patch.active) return patch.downstream.getRenderShell.apply(this, args);
@@ -431,8 +444,9 @@ export function installToolExpandedBackground(): () => void {
 /** 安装 default mode 全局工具渲染补丁（不含展开背景，见 installToolExpandedBackground）。 */
 export function installDefaultMode(
 	writeExecutionMetadata: WriteExecutionMetadataStore,
+	codemodeIo?: CodemodeIoStore,
 ): DefaultModeHooks {
-	const globalToolRendering = installGlobalToolRendering(writeExecutionMetadata);
+	const globalToolRendering = installGlobalToolRendering(writeExecutionMetadata, codemodeIo);
 	// Pi 内部接口不兼容时放弃补丁：宁可回退原生渲染，也不要半装状态。
 	if (!globalToolRendering) {
 		return {

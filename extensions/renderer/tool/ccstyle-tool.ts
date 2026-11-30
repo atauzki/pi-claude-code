@@ -20,6 +20,7 @@ import {
 	codemodeExpandedBody,
 	createCodemodeResultComponent,
 } from "./codemode.ts";
+import type { CodemodeIoStore } from "./codemode-io.ts";
 import {
 	buildStreamingWritePreview,
 	countWriteDiffStats,
@@ -400,6 +401,7 @@ export function createCcstyleTool(
 	originalTool: any,
 	writeExecutionMetadata: WriteExecutionMetadataStore,
 	toolName: string,
+	codemodeIo?: CodemodeIoStore,
 ): any {
 	const label = originalTool.label || toolName;
 	const defaultTitle = label === toolName ? humanizeToolLabel(label) : label;
@@ -629,12 +631,17 @@ export function createCcstyleTool(
 				);
 				if (agentResult) return agentResult;
 			}
-			// codemode：折叠态自己画子调用树，展开态给全部子调用与去掉脚本头的输出
+			// codemode：折叠态画子调用树，展开态逐项显示输入和输出
 			if (toolName === CODEMODE_TOOL_NAME) {
 				if (!options?.isPartial) setToolVisualState(context, isError ? "error" : "success");
 				if (expanded) {
 					return renderExpandedToolResult(
-						codemodeExpandedBody(result),
+						codemodeExpandedBody(
+							result,
+							codemodeIo?.getCalls(context?.toolCallId),
+							Boolean(options?.isPartial),
+							context?.args?.code,
+						),
 						theme,
 						isError,
 						context?.lastComponent,

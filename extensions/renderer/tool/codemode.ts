@@ -16,6 +16,13 @@ import { oneLine } from "../../utils/format.ts";
 import { toolLoadingIcon } from "../../utils/tool-loading-icon.ts";
 import { sanitizeToolResultText } from "../../utils/tool-result-sanitize.ts";
 import { expandedLineLimit } from "../transcript-scope.ts";
+import type { CodemodeCallIo, CodemodeCallOutput } from "./codemode-io.ts";
+import {
+	codemodeOutputHash,
+	formatCodemodeScriptOutput,
+	historicalCodemodeOutputs,
+} from "./codemode-output.ts";
+import { readCodemodeSpill } from "./codemode-spill.ts";
 import { mcpToolTitle } from "./mcp-title.ts";
 import {
 	humanizeToolLabel,
@@ -25,6 +32,7 @@ import {
 	toolCallSummary,
 } from "./names.ts";
 import { formatToolDuration, headTruncateToWidth, toolViewportWidth } from "./result.ts";
+import { formatToolInputArgs } from "./tool-io.ts";
 
 export const CODEMODE_TOOL_NAME = "codemode";
 
@@ -37,6 +45,7 @@ const INDENT = " ";
 const SCRIPT_HEADER = /^Script (completed|failed)\nWall time [\d.]+ seconds\nOutput:\n$/;
 
 export type CodemodeNestedCall = {
+	id?: unknown;
 	name?: unknown;
 	/** 紧凑 JSON；过长时 pi 会截断，截断后 JSON.parse 会失败。 */
 	args?: unknown;
@@ -51,14 +60,32 @@ export function codemodeCalls(result: any): CodemodeNestedCall[] {
 	return Array.isArray(calls) ? calls : [];
 }
 
-/** 去掉脚本头之后的输出正文（已清理终端转义）。 */
-export function codemodeOutputText(result: any): string {
-	const content = Array.isArray(result?.content) ? result.content : [];
+/** 内容块由 Pi 按结果快照替换，折叠态重绘时复用已格式化的正文。 */
+const scriptOutputCache = new WeakMap<unknown[], string>();
+
+type OutputReceiver = (source: string, display: string, heading?: string) => boolean;
+
+export function codemodeOutputText(result: any, receive?: OutputReceiver): string {
+	const content = result?.content;
+	if (!Array.isArray(content)) return "";
+	const cached = receive ? undefined : scriptOutputCache.get(content);
+	if (cached !== undefined) return cached;
+	const { header, raw } = scriptOutputPayload(content);
+	const output = formatCodemodeScriptOutput(
+		raw,
+		Boolean(header?.startsWith("Script failed")),
+		receive,
+	);
+	if (!receive) scriptOutputCache.set(content, output);
+	return output;
+}
+
+function scriptOutputPayload(content: any[]): { header?: string; raw: string } {
 	const blocks = content
-		.filter((item: any) => item?.type === "text")
-		.map((item: any) => String(item?.text ?? ""));
-	if (blocks.length > 0 && SCRIPT_HEADER.test(blocks[0]!)) blocks.shift();
-	return sanitizeToolResultText(blocks.join("\n"), 16_384).trim();
+		.filter((item) => item?.type === "text")
+		.map((item) => String(item?.text ?? ""));
+	const header = blocks[0] && SCRIPT_HEADER.test(blocks[0]) ? blocks.shift() : undefined;
+	return { header, raw: blocks.join("\n") };
 }
 
 export function codemodeOutputLineCount(result: any): number {
@@ -314,31 +341,190 @@ export function codemodeCollapsedLines(options: {
 	return lines;
 }
 
-/** 展开态正文：全部子调用（含错误文本）+ 去掉脚本头的输出 + 全量输出路径。 */
-export function codemodeExpandedBody(result: any): string {
-	const parts: string[] = [];
+export function formatCodemodeCallInput(args: unknown): string {
+	return sanitizeToolResultText(formatToolInputArgs(args, 2_048));
+}
+
+/** 没有完整参数时，从 Pi 的紧凑预览尽量恢复可读字段。 */
+function fallbackCallInput(args: unknown): string {
+	if (typeof args !== "string" || !args) return "";
+	const parsed = parseCallArgs(args);
+	if (!parsed) return sanitizeToolResultText(args);
+	const text = formatCodemodeCallInput(parsed.args);
+	return parsed.complete ? text : `${text}\n… (input truncated)`;
+}
+
+function callSection(label: string, value: string): string {
+	return value.includes("\n")
+		? `  ${label}:\n    ${value.replaceAll("\n", "\n    ")}`
+		: `  ${label}: ${value}`;
+}
+
+function rememberOwner(owners: Map<string, string | null>, key: string, id: string): void {
+	const previous = owners.get(key);
+	owners.set(key, previous === undefined || previous === id ? id : null);
+}
+
+function commandFromHeading(heading: string): string {
+	return heading
+		.replace(/^(?:Command:\s+|[-=#]{2,}\s+)/i, "")
+		.replace(/\s+[-=#]{2,}$/, "")
+		.trim();
+}
+
+/** 展开态按调用显示参数与结果，剩余的脚本输出单独列在最后。 */
+export function codemodeExpandedBody(
+	result: any,
+	ioByCallId?: ReadonlyMap<string, CodemodeCallIo>,
+	running = false,
+	code?: unknown,
+): string {
 	const calls = codemodeCalls(result);
-	if (calls.length > 0) {
-		parts.push(
-			calls
-				.map((call) => {
-					const name = String(call?.name ?? "tool");
-					const raw = typeof call?.args === "string" ? call.args : "";
-					const meta = callMeta(call);
-					const head = [name, raw, ...meta].filter(Boolean).join(" ");
-					const error =
-						typeof call?.error === "string" && call.error
-							? `\n    ${call.error.split("\n").join("\n    ")}`
-							: "";
-					return `${head}${error}`;
-				})
-				.join("\n"),
-		);
+	const savedArgs = new Map<string, unknown>();
+	if (Array.isArray(result?.nestedCalls?.calls)) {
+		for (const call of result.nestedCalls.calls) {
+			if (typeof call?.id === "string" && call.arguments !== undefined) {
+				savedArgs.set(call.id, call.arguments);
+			}
+		}
 	}
-	const output = codemodeOutputText(result);
-	if (output) parts.push(output);
+	const outputs = new Map<string, CodemodeCallOutput>();
+	const hashes = new Map<string, string | null>();
+	const commands = new Map<string, string | null>();
+	const ids = new Set<string>();
+	for (const call of calls) {
+		if (typeof call?.id !== "string" || call.id.endsWith("/?")) continue;
+		const id = call.id;
+		ids.add(id);
+		const saved = result?.details?.ccstyleCallOutputs?.[id];
+		const legacy = result?.details?.ccstyleChildPreviews?.[id];
+		const io = ioByCallId?.get(id);
+		outputs.set(id, { output: io?.output ?? saved?.output ?? legacy?.output });
+		const fingerprints = io?.hashes ?? saved?.hashes;
+		if (Array.isArray(fingerprints)) {
+			for (const hash of fingerprints) {
+				if (typeof hash === "string") rememberOwner(hashes, hash, id);
+			}
+		}
+		if (call.name === "bash") {
+			const parsed = typeof call.args === "string" ? parseCallArgs(call.args) : undefined;
+			const args = savedArgs.get(id) ?? (parsed?.complete ? parsed.args : undefined);
+			if (
+				args &&
+				typeof args === "object" &&
+				"command" in args &&
+				typeof args.command === "string"
+			) {
+				rememberOwner(commands, args.command.trim(), id);
+			}
+		}
+	}
+	const legacySources = result?.details?.ccstyleOutputSources;
+	if (legacySources && typeof legacySources === "object") {
+		for (const [hash, id] of Object.entries(legacySources)) {
+			if (typeof id === "string" && ids.has(id)) rememberOwner(hashes, hash, id);
+			else if (id === null) hashes.set(hash, null);
+		}
+	}
+	const moved = new Map<string, string>();
+	const firstId = calls[0]?.id;
+	const parentId =
+		typeof firstId === "string" && firstId.endsWith("/1") ? firstId.slice(0, -2) : undefined;
+	let ordered: string[] | undefined;
+	if (
+		!running &&
+		parentId &&
+		typeof code === "string" &&
+		calls.every(
+			(call, i) =>
+				(call?.status === "ok" || call?.status === "error") && call.id === `${parentId}/${i + 1}`,
+		) &&
+		Array.isArray(result?.content)
+	) {
+		const { header, raw } = scriptOutputPayload(result.content);
+		if (header?.startsWith("Script completed")) {
+			const source = raw.startsWith("Warning: truncated output (")
+				? readCodemodeSpill(raw, result?.details?.fullOutputPath)
+				: raw;
+			if (source !== undefined) {
+				ordered = historicalCodemodeOutputs(
+					source,
+					code,
+					calls.map((call) => {
+						const args = typeof call.id === "string" ? savedArgs.get(call.id) : undefined;
+						const subject =
+							args &&
+							typeof args === "object" &&
+							"subject" in args &&
+							typeof args.subject === "string"
+								? args.subject
+								: undefined;
+						return { name: call.name, subject };
+					}),
+				);
+			}
+		}
+	}
+	const output = ordered
+		? ""
+		: codemodeOutputText(
+				result,
+				hashes.size || commands.size
+					? (source, display, heading) => {
+							const hash = hashes.size ? codemodeOutputHash(source) : undefined;
+							const exactId = hash ? hashes.get(hash) : undefined;
+							const id =
+								exactId ?? (heading ? commands.get(commandFromHeading(heading)) : undefined);
+							if (!id) return false;
+							// 执行事件给出的结果包含退出码等信息，脚本打印的内容只用来补缺或替换截断预览。
+							const captured = outputs.get(id)?.output;
+							if (!captured || captured.endsWith("… (output truncated)")) {
+								const preview = sanitizeToolResultText(display, 16_384).trimEnd();
+								if (preview && (!moved.has(id) || moved.get(id)!.length < preview.length))
+									moved.set(id, preview);
+							}
+							return Boolean(captured || moved.has(id));
+						}
+					: undefined,
+			);
+	const parts = calls.map((call, index) => {
+		const name = oneLine(String(call?.name ?? "tool"));
+		const id = typeof call?.id === "string" ? call.id : "";
+		const io = ioByCallId?.get(id);
+		const args = savedArgs.get(id);
+		const status = call?.status;
+		const icon =
+			status === "ok" ? "✓" : status === "error" ? "✗" : status === "cancelled" ? "⊘" : "…";
+		const input =
+			io?.input ??
+			(args === undefined ? fallbackCallInput(call?.args) : formatCodemodeCallInput(args));
+		const error =
+			typeof call?.error === "string" ? sanitizeToolResultText(call.error).trimEnd() : "";
+		const savedOutput = outputs.get(id)?.output;
+		const captured =
+			moved.get(id) ??
+			(savedOutput?.endsWith("… (output truncated)")
+				? (ordered?.[index] ?? savedOutput)
+				: (savedOutput ?? ordered?.[index]));
+		const output =
+			captured ||
+			error ||
+			(captured === ""
+				? "(empty)"
+				: running && (!status || status === "running")
+					? "Running…"
+					: "(output unavailable)");
+		return [
+			[icon, name, ...callMeta(call)].join(" "),
+			callSection("Input", input || "(empty)"),
+			callSection(status === "error" ? "Error" : "Output", output),
+		].join("\n");
+	});
+	if (output) parts.push(calls.length ? `Script output:\n${output}` : output);
 	const full = result?.details?.fullOutputPath;
-	if (typeof full === "string" && full.trim()) parts.push(`Full output: ${full.trim()}`);
+	if (typeof full === "string" && full.trim()) {
+		parts.push(`Full output: ${sanitizeToolResultText(full.trim())}`);
+	}
 	return parts.join("\n\n");
 }
 

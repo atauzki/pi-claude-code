@@ -1,0 +1,266 @@
+import { createHash } from "node:crypto";
+import { sanitizeToolResultText } from "../../utils/tool-result-sanitize.ts";
+import { printedCalls } from "./codemode-script-order.ts";
+
+export function codemodeOutputHash(text: string): string | undefined {
+	const body = text.trimEnd();
+	if (!body || body.length > 2_000_000) return undefined;
+	return createHash("sha256").update(body).digest("base64url");
+}
+
+const PREVIEW_CHARS = 16_384;
+// Parse beyond the display limit so a long but complete JSON result still renders as text.
+const PARSE_CHARS = 128_000;
+const MAX_NESTING = 12;
+const BASH_RESULT_KEYS = new Set([
+	"output",
+	"truncated",
+	"exit_code",
+	"wall_time_seconds",
+	"full_output_path",
+	"full_output_error",
+]);
+
+export function formatBashOutput(value: unknown): string | undefined {
+	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+	const fields = value as Record<string, unknown>;
+	const { output, truncated, exit_code, wall_time_seconds, full_output_path, full_output_error } =
+		fields;
+	if (
+		typeof output !== "string" ||
+		typeof truncated !== "boolean" ||
+		typeof exit_code !== "number" ||
+		typeof wall_time_seconds !== "number" ||
+		(full_output_path !== undefined && typeof full_output_path !== "string") ||
+		(full_output_error !== undefined && typeof full_output_error !== "string") ||
+		Object.keys(fields).some((key) => !BASH_RESULT_KEYS.has(key))
+	) {
+		return undefined;
+	}
+	const lines: string[] = [];
+	if (exit_code !== 0) lines.push(`[exit code ${exit_code}]`);
+	if (truncated) lines.push("[output truncated]");
+	if (full_output_path) lines.push(`Full output: ${full_output_path}`);
+	if (full_output_error) lines.push(`Full output unavailable: ${full_output_error}`);
+	lines.push(output.trimEnd() || "(no output)");
+	return lines.join("\n");
+}
+
+function formatField(label: string, value: unknown, depth: number): string {
+	const text = formatValue(value, depth + 1);
+	if ((value !== null && typeof value === "object") || text.includes("\n")) {
+		return `${label}\n  ${text.replaceAll("\n", "\n  ")}`;
+	}
+	return `${label} ${text}`;
+}
+
+function formatValue(value: unknown, depth: number): string {
+	if (value === null || typeof value !== "object") return String(value) || "(empty text)";
+	if (depth >= MAX_NESTING) return "… (nested data omitted)";
+	if (Array.isArray(value)) {
+		return value.map((item) => formatField("-", item, depth)).join("\n") || "(empty list)";
+	}
+	const fields = value as Record<string, unknown>;
+	return (
+		formatBashOutput(fields) ??
+		(Object.entries(fields)
+			.map(([key, item]) =>
+				formatField(`${key.replace(/[\r\n\t]/g, " ") || "(empty key)"}:`, item, depth),
+			)
+			.join("\n") ||
+			"(empty object)")
+	);
+}
+
+type TakeOutput = (source: string, display: string, heading?: string) => boolean;
+const MOVED = Symbol("moved codemode output");
+
+function removeToolResults(value: unknown, take: TakeOutput, depth = 0): unknown {
+	if (depth >= MAX_NESTING) return value;
+	if (depth > 0) {
+		const raw = typeof value === "string" ? value : JSON.stringify(value);
+		if (take(raw, formatValue(value, 0))) return MOVED;
+	}
+	if (Array.isArray(value)) {
+		const items = value.map((item) => removeToolResults(item, take, depth + 1));
+		const kept = items.filter((item) => item !== MOVED);
+		return items.length > 0 && kept.length === 0 ? MOVED : kept;
+	}
+	if (
+		value &&
+		typeof value === "object" &&
+		Object.keys(value).length === 2 &&
+		"status" in value &&
+		value.status === "fulfilled" &&
+		"value" in value
+	) {
+		const inner = removeToolResults(value.value, take, depth + 1);
+		return inner === MOVED ? MOVED : { status: value.status, value: inner };
+	}
+	return value;
+}
+
+const COMMAND_HEADING = /^(?:[-=#]{2,}\s|Command:\s)/i;
+
+/** A raw line or a truncated JSON fragment stays text. */
+function formatItem(raw: string, take?: TakeOutput): string {
+	const trimmed = raw.trim();
+	let value: unknown;
+	if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+		try {
+			value = JSON.parse(trimmed);
+		} catch {
+			// Plain text can still be matched by its original contents.
+		}
+	}
+	const display = value === undefined ? raw : formatValue(value, 0);
+	if (!take) return display;
+	if (take(raw, display)) return "";
+	if (value !== undefined) {
+		const compact = JSON.stringify(value);
+		if (compact !== raw && take(compact, display)) return "";
+		const remaining = removeToolResults(value, take);
+		return remaining === MOVED ? "" : formatValue(remaining, 0);
+	}
+	// Some scripts print a heading and exit code around captured shell output.
+	const lines = raw.trimEnd().split("\n");
+	const start = COMMAND_HEADING.test(lines[0] ?? "") ? 1 : 0;
+	const hasExit = /^\s*exit(?:\s+code)?\s*[:=]?\s*-?\d+\s*$/i.test(lines.at(-1) ?? "");
+	if (start || hasExit) {
+		const inner = lines.slice(start, hasExit ? -1 : undefined).join("\n");
+		const body = hasExit ? `${inner}\n${lines.at(-1)}` : inner;
+		if (take(inner, body, start ? lines[0] : undefined)) return "";
+	}
+	return raw;
+}
+
+function numberedTextItems(body: string): string[] | undefined {
+	const headers = [...body.matchAll(/^==> text (\d+)\/(\d+) <==(?:\n|$)/gm)];
+	if (
+		headers[0]?.index !== 0 ||
+		headers.length < 2 ||
+		headers.some((header, i) => Number(header[1]) !== i + 1 || Number(header[2]) !== headers.length)
+	) {
+		return undefined;
+	}
+	return headers.map((header, i) =>
+		body.slice(header.index + header[0].length, headers[i + 1]?.index).trimEnd(),
+	);
+}
+
+type HistoricalCall = { name: unknown; subject?: string };
+
+export function historicalCodemodeOutputs(
+	raw: string,
+	code: unknown,
+	calls: readonly HistoricalCall[],
+): string[] | undefined {
+	if (raw.length > PARSE_CHARS || calls.length === 0) return;
+	const items = numberedTextItems(raw) ?? (calls.length === 1 ? [raw] : []);
+	if (items.length !== calls.length) return;
+	const plan = printedCalls(code, calls.length);
+	let outputs: string[];
+	if (plan?.every((call, i) => call.name === calls[i]?.name)) {
+		outputs = plan.map(({ name, projection }, i) => {
+			const item = items[i]!;
+			// `value?.output` prints shell stdout directly, even when it happens to be JSON.
+			if (projection === "stdout") return item;
+			if (name !== "bash" && projection !== "settled") return formatItem(item);
+			let value: unknown;
+			try {
+				value = JSON.parse(item);
+			} catch {
+				return item;
+			}
+			if (
+				projection === "settled" &&
+				value &&
+				typeof value === "object" &&
+				"status" in value &&
+				value.status === "fulfilled" &&
+				"value" in value
+			) {
+				value = value.value;
+			}
+			return formatValue(value, 0);
+		});
+	} else {
+		// Asynchronous map callbacks can print in completion order. The acknowledgment names its task.
+		const subjects = new Map<string, string>();
+		for (const item of items) {
+			const subject = /^Task #\d+ created successfully: ([^\n]+)$/.exec(item.trimEnd())?.[1];
+			if (!subject || subjects.has(subject)) return;
+			subjects.set(subject, item);
+		}
+		const used = new Set<string>();
+		outputs = [];
+		for (const call of calls) {
+			const { name, subject } = call;
+			if (name !== "TaskCreate" || !subject || used.has(subject)) return;
+			const output = subjects.get(subject);
+			if (output === undefined) return;
+			used.add(subject);
+			outputs.push(output);
+		}
+	}
+	return outputs.map((output) => {
+		const preview = sanitizeToolResultText(output, PREVIEW_CHARS).trimEnd();
+		return output.length > PREVIEW_CHARS ? `${preview}\n… (output truncated)` : preview;
+	});
+}
+
+function formatTextItems(body: string, take?: TakeOutput): string {
+	const items = numberedTextItems(body);
+	if (!items) {
+		if (take) {
+			const lines = body.split("\n");
+			const starts = lines.flatMap((line, index) => (COMMAND_HEADING.test(line) ? [index] : []));
+			if (starts.length > 1) {
+				const sections = [lines.slice(0, starts[0]).join("\n")];
+				const entries = starts.map((start, i) => lines.slice(start, starts[i + 1]).join("\n"));
+				const kept = entries.map((entry) => formatItem(entry, take));
+				if (kept.some((entry) => !entry)) return [...sections, ...kept].filter(Boolean).join("\n");
+			}
+		}
+		return formatItem(body, take);
+	}
+	return items
+		.map((item) => formatItem(item, take))
+		.filter(Boolean)
+		.join("\n\n");
+}
+
+export function formatCodemodeScriptOutput(
+	raw: string,
+	failed: boolean,
+	take?: TakeOutput,
+): string {
+	if (raw.length > PARSE_CHARS) return `${sanitizeToolResultText(raw, PREVIEW_CHARS).trimEnd()}…`;
+	const error = failed ? [...raw.matchAll(/^Script error:\n/gm)].at(-1) : undefined;
+	const output = error ? raw.slice(0, error.index).trimEnd() : raw;
+	const logStart = /^<console_output>\n/m.exec(output);
+	const logEnd = /^<\/console_output>$/gm;
+	if (logStart) logEnd.lastIndex = logStart.index + logStart[0].length;
+	const logClose = logStart ? logEnd.exec(output) : null;
+	const sections: string[] = [];
+	if (logStart && logClose) {
+		sections.push(formatTextItems(output.slice(0, logStart.index).trimEnd(), take));
+		const logText = output.slice(logStart.index + logStart[0].length, logClose.index).trimEnd();
+		const keptLogs =
+			formatItem(logText, take) === ""
+				? ""
+				: logText
+						.split("\n")
+						.map((line) => formatItem(line, take))
+						.filter(Boolean)
+						.join("\n");
+		if (keptLogs) sections.push(`Console:\n${keptLogs}`);
+		sections.push(output.slice(logClose.index + logClose[0].length).trimStart());
+	} else {
+		sections.push(formatTextItems(output, take));
+	}
+	if (error) sections.push(raw.slice(error.index));
+	const text = sections.filter(Boolean).join("\n\n");
+	const preview = sanitizeToolResultText(text, PREVIEW_CHARS).trim();
+	return text.length > PREVIEW_CHARS ? `${preview}…` : preview;
+}
