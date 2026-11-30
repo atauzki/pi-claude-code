@@ -429,12 +429,12 @@ export function codemodeExpandedBody(
 		}
 	}
 	// A match identifies a child; consume the printed item only if that child shows it.
-	const showOnChild = (id: string, printed: string): boolean => {
+	const showOnChild = (id: string, printed: string, canExtend: boolean): boolean => {
 		const visible = outputs.get(id);
 		if (visible === printed) return true;
 		if (visible !== undefined) {
 			const suffix = "\n… (output truncated)";
-			if (!visible.endsWith(suffix)) return false;
+			if (!canExtend || !visible.endsWith(suffix)) return false;
 			const prefix = visible.slice(0, -suffix.length);
 			if (!printed.startsWith(prefix) || printed.length <= prefix.length) return false;
 		}
@@ -482,7 +482,17 @@ export function codemodeExpandedBody(
 	const output = ordered
 		? codemodeOutputPreview(
 				ordered
-					.filter(({ callIndex, output }) => !showOnChild(calls[callIndex]!.id as string, output))
+					.filter(({ callIndex, output, sliced }) => {
+						const id = calls[callIndex]!.id as string;
+						// A slice may be the whole value. Only a complete result fingerprint proves that.
+						if (
+							sliced &&
+							outputs.get(id) !== output &&
+							hashes.get(codemodeOutputHash(output) ?? "") !== id
+						)
+							return true;
+						return !showOnChild(id, output, true);
+					})
 					.map(({ output }) => output)
 					.join("\n\n"),
 			)
@@ -492,10 +502,9 @@ export function codemodeExpandedBody(
 					? (source, display, heading) => {
 							const hash = hashes.size ? codemodeOutputHash(source) : undefined;
 							const exactId = hash ? hashes.get(hash) : undefined;
-							const id =
-								exactId ?? (heading ? commands.get(commandFromHeading(heading)) : undefined);
-							if (!id) return false;
-							return showOnChild(id, codemodeOutputPreview(display));
+							const id = heading ? commands.get(commandFromHeading(heading)) : exactId;
+							if (!id || (exactId && exactId !== id)) return false;
+							return showOnChild(id, codemodeOutputPreview(display), exactId === id);
 						}
 					: undefined,
 			);

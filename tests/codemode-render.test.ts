@@ -254,6 +254,67 @@ test("展开卡片在实时与回放中保留与子调用摘要不同的脚本�
 	}
 });
 
+test("单凭 stdout 的哈希不能移除脚本自己的标题", () => {
+	const id = "c/1";
+	const captured = {
+		input: "command: echo abc",
+		output: "abc",
+		hashes: [codemodeOutputHash("abc")!],
+	};
+	const script = "--- Expected value ---\nabc\nCommand: echo abc\nabc";
+	const original = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{ type: "text", text: script },
+			],
+		},
+		[call({ name: "bash", args: '{"command":"echo abc"}' })],
+	);
+	const live = codemodeExpandedBody(original, new Map([[id, captured]]));
+	const saved = codemodeExpandedBody({
+		...original,
+		details: { ...original.details, ccstyleCallOutputs: { [id]: captured } },
+	});
+	assert.equal(live, saved);
+	assert.equal(live.split("Script output:\n")[1], "--- Expected value ---\nabc");
+});
+
+test("脚本打印切片时保留子调用截断提示和独立脚本输出", () => {
+	const full = "x".repeat(9_000);
+	const captured = {
+		input: "path: long",
+		output: `${full.slice(0, 4096)}\n… (output truncated)`,
+		hashes: [codemodeOutputHash(full)!],
+	};
+	const code =
+		"for (const [i,r] of (await Promise.allSettled([tools.read({path:'long'})])).entries()) {const value=r.value ?? r.reason; if(i===0){store('whole',value);text(typeof value==='string'?value.slice(0,5000):value);}else text(value);}";
+	const slice = full.slice(0, 5000);
+	const original = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{ type: "text", text: slice },
+			],
+		},
+		[call({ name: "read", args: '{"path":"long"}' })],
+	);
+	const live = codemodeExpandedBody(original, new Map([["c/1", captured]]), false, code);
+	const saved = codemodeExpandedBody(
+		{ ...original, details: { ...original.details, ccstyleCallOutputs: { "c/1": captured } } },
+		undefined,
+		false,
+		code,
+	);
+	assert.equal(live, saved);
+	assert.match(live.split("\n\nScript output:")[0]!, /… \(output truncated\)$/);
+	assert.equal(live.split("Script output:\n")[1], slice);
+	assert.equal(
+		codemodeExpandedBody(original, undefined, false, code).split("Script output:\n")[1],
+		slice,
+	);
+});
+
 test("命令标题相同仅归并相同正文，另行打印的统计保持原位", () => {
 	const script = "Command: echo abc\nabc\nCommand: echo abc\ncharacters: 3";
 	const body = codemodeExpandedBody(

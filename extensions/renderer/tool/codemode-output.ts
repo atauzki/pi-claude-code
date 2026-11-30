@@ -181,7 +181,7 @@ export function historicalCodemodeOutputs(
 	raw: string,
 	code: unknown,
 	calls: readonly HistoricalCall[],
-): { callIndex: number; output: string }[] | undefined {
+): { callIndex: number; output: string; sliced?: boolean }[] | undefined {
 	if (raw.length > PARSE_CHARS || calls.length === 0) return;
 	const items = numberedTextItems(raw) ?? (calls.length === 1 ? [raw] : []);
 	if (items.length !== calls.length) return;
@@ -190,7 +190,7 @@ export function historicalCodemodeOutputs(
 		const outputs = plan.map(({ name, projection }, i) => {
 			const item = items[i]!;
 			// `value?.output` prints shell stdout directly, even when it happens to be JSON.
-			if (projection === "stdout") return item;
+			if (projection === "stdout" || projection === "slice") return item;
 			if (name !== "bash" && projection !== "settled") return formatItem(item);
 			let value: unknown;
 			try {
@@ -213,6 +213,7 @@ export function historicalCodemodeOutputs(
 		return outputs.map((output, callIndex) => ({
 			callIndex,
 			output: codemodeOutputPreview(output),
+			...(plan[callIndex]!.projection === "slice" ? { sliced: true } : {}),
 		}));
 	}
 	const bySubject = new Map<string, number>();

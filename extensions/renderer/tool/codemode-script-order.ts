@@ -1,4 +1,4 @@
-type Projection = "settled" | "value" | "stdout" | "direct";
+type Projection = "settled" | "value" | "stdout" | "direct" | "slice";
 export type PrintedCall = { name: string; projection: Projection };
 
 type IssuedCall = { name: string; ordinal: number };
@@ -217,7 +217,7 @@ export function printedCalls(code: unknown, count: number): PrintedCall[] | unde
 				tokens.expect(")", ".", "entries", "(", ")", ")", "{", "const");
 				const value = tokens.identifier();
 				tokens.expect("=");
-				resultProjection(item);
+				const projection = resultProjection(item);
 				tokens.expect(";", "if", "(", index, "===", "0", ")", "{", "store", "(");
 				pureValue();
 				tokens.expect(",", value, ")", ";", "text", "(", "typeof", value, "===");
@@ -225,7 +225,7 @@ export function printedCalls(code: unknown, count: number): PrintedCall[] | unde
 				tokens.expect("?", value, ".", "slice", "(", "0", ",");
 				if (!/^\d+$/.test(tokens.take())) throw INVALID_SOURCE;
 				tokens.expect(")", ":", value, ")", ";", "}", "else", "text", "(", value, ")", ";", "}");
-				for (const call of calls) publish(call, "value");
+				for (const [i, call] of calls.entries()) publish(call, i === 0 ? "slice" : projection);
 				return true;
 			}
 			const item = tokens.identifier();
