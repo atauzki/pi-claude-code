@@ -16,6 +16,7 @@ import {
 } from "../extensions/renderer/tool/codemode.ts";
 import { CodemodeIoStore } from "../extensions/renderer/tool/codemode-io.ts";
 import {
+	codemodeOutputHash,
 	formatCodemodeScriptOutput,
 	historicalCodemodeOutputs,
 } from "../extensions/renderer/tool/codemode-output.ts";
@@ -138,7 +139,10 @@ test("历史 fulfilled 批次逐项回退，邻项仍按原逻辑格式化", () 
 			"await Promise.allSettled([tools.bash({command:'x'}),tools.read({path:'f'})]).then(rs=>rs.forEach(text));",
 			[{ name: "bash" }, { name: "read" }],
 		),
-		[raw, "count: 2"],
+		[
+			{ callIndex: 0, output: raw },
+			{ callIndex: 1, output: "count: 2" },
+		],
 	);
 });
 
@@ -218,6 +222,53 @@ test("脚本输出：乱序返回的子调用按 ID 归位，恢复会话后仍�
 		/Input: command: echo alpha\n {2}Output: alpha[\s\S]*Input: command: echo beta\n {2}Output: beta/,
 	);
 	assert.equal(restored.split("Script output:\n")[1], "-\n  summary: keep me");
+});
+
+test("展开卡片在实时与回放中保留与子调用摘要不同的脚本输出", () => {
+	const id = "c/1";
+	const json = '{"ids":[101,102,103]}';
+	const hash = codemodeOutputHash(json)!;
+	const captured = { input: "(empty)", output: "查到 3 项", hashes: [hash] };
+	const original = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{ type: "text", text: json },
+			],
+		},
+		[call({ id, name: "lookup", args: "{}" })],
+	);
+	for (const code of ["text(await tools.lookup({}));", undefined]) {
+		const live = codemodeExpandedBody(original, new Map([[id, captured]]), false, code);
+		const saved = codemodeExpandedBody(
+			{ ...original, details: { ...original.details, ccstyleCallOutputs: { [id]: captured } } },
+			undefined,
+			false,
+			code,
+		);
+		assert.equal(saved, live);
+		assert.match(
+			live,
+			/Output: 查到 3 项\n\nScript output:\nids:\n {2}- 101\n {2}- 102\n {2}- 103/,
+		);
+	}
+});
+
+test("命令标题相同仅归并相同正文，另行打印的统计保持原位", () => {
+	const script = "Command: echo abc\nabc\nCommand: echo abc\ncharacters: 3";
+	const body = codemodeExpandedBody(
+		result(
+			{
+				content: [
+					{ type: "text", text: HEADER },
+					{ type: "text", text: script },
+				],
+			},
+			[call({ name: "bash", args: '{"command":"echo abc"}' })],
+		),
+		new Map([["c/1", { input: "echo abc", output: "abc" }]]),
+	);
+	assert.match(body, /Output: abc\n\nScript output:\nCommand: echo abc\ncharacters: 3$/);
 });
 
 test("脚本输出：旧记录有明确命令标题时可归位，其余文字保持原位", () => {
@@ -664,12 +715,16 @@ test("历史推断的失败正文只在保存、实时和 call.error 都缺失�
 			false,
 			code,
 		);
+	const errorSection = (body: string) => body.split("\n\nScript output:")[0]!;
 	assert.match(replay(), /status: rejected/);
-	assert.match(replay("call failed"), /Error: call failed$/);
-	assert.match(replay("call failed", "saved failure"), /Error: saved failure$/);
-	assert.match(replay("call failed", "saved failure", "live failure"), /Error: live failure$/);
+	assert.match(errorSection(replay("call failed")), /Error: call failed$/);
+	assert.match(errorSection(replay("call failed", "saved failure")), /Error: saved failure$/);
 	assert.match(
-		replay("call failed", "saved failure\n… (output truncated)"),
+		errorSection(replay("call failed", "saved failure", "live failure")),
+		/Error: live failure$/,
+	);
+	assert.match(
+		errorSection(replay("call failed", "saved failure\n… (output truncated)")),
 		/saved failure\n +… \(output truncated\)$/,
 	);
 });

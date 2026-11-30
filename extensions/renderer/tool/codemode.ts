@@ -16,9 +16,10 @@ import { oneLine } from "../../utils/format.ts";
 import { toolLoadingIcon } from "../../utils/tool-loading-icon.ts";
 import { sanitizeToolResultText } from "../../utils/tool-result-sanitize.ts";
 import { expandedLineLimit } from "../transcript-scope.ts";
-import type { CodemodeCallIo, CodemodeCallOutput } from "./codemode-io.ts";
+import type { CodemodeCallIo } from "./codemode-io.ts";
 import {
 	codemodeOutputHash,
+	codemodeOutputPreview,
 	formatCodemodeScriptOutput,
 	historicalCodemodeOutputs,
 } from "./codemode-output.ts";
@@ -171,13 +172,10 @@ export function codemodeCodeLines(
 	return lines;
 }
 
-/**
- * 所以包一层 `() => { … }` 再取中间那一行。失败或没着色时退回原文。
- */
+/** 将单行摘要放进函数体，让 return 等语句按 JavaScript 着色。 */
 export function highlightCodeSummary(summary: string): string {
 	try {
-		const lines = highlightCode(`() => { ${summary} }`, "javascript");
-		const colored = lines[0]?.replace(/^\(\) => \{ /, "").replace(/ \}$/, "");
+		const [, colored] = highlightCode(`() => {\n${summary}\n}`, "javascript");
 		return colored && stripAnsi(colored) === summary ? colored : summary;
 	} catch {
 		return summary;
@@ -388,7 +386,7 @@ export function codemodeExpandedBody(
 			}
 		}
 	}
-	const outputs = new Map<string, CodemodeCallOutput>();
+	const outputs = new Map<string, string>();
 	const hashes = new Map<string, string | null>();
 	const commands = new Map<string, string | null>();
 	const ids = new Set<string>();
@@ -399,7 +397,11 @@ export function codemodeExpandedBody(
 		const saved = result?.details?.ccstyleCallOutputs?.[id];
 		const legacy = result?.details?.ccstyleChildPreviews?.[id];
 		const io = ioByCallId?.get(id);
-		outputs.set(id, { output: io?.output ?? saved?.output ?? legacy?.output });
+		const captured = io?.output ?? saved?.output ?? legacy?.output;
+		const error =
+			typeof call.error === "string" ? sanitizeToolResultText(call.error).trimEnd() : "";
+		const visible = call.status === "error" && error ? captured || error : captured;
+		if (typeof visible === "string") outputs.set(id, visible);
 		const fingerprints = io?.hashes ?? saved?.hashes;
 		if (Array.isArray(fingerprints)) {
 			for (const hash of fingerprints) {
@@ -426,11 +428,23 @@ export function codemodeExpandedBody(
 			else if (id === null) hashes.set(hash, null);
 		}
 	}
-	const moved = new Map<string, string>();
+	// A match identifies a child; consume the printed item only if that child shows it.
+	const showOnChild = (id: string, printed: string): boolean => {
+		const visible = outputs.get(id);
+		if (visible === printed) return true;
+		if (visible !== undefined) {
+			const suffix = "\n… (output truncated)";
+			if (!visible.endsWith(suffix)) return false;
+			const prefix = visible.slice(0, -suffix.length);
+			if (!printed.startsWith(prefix) || printed.length <= prefix.length) return false;
+		}
+		outputs.set(id, printed);
+		return true;
+	};
 	const firstId = calls[0]?.id;
 	const parentId =
 		typeof firstId === "string" && firstId.endsWith("/1") ? firstId.slice(0, -2) : undefined;
-	let ordered: string[] | undefined;
+	let ordered: ReturnType<typeof historicalCodemodeOutputs>;
 	if (
 		!running &&
 		parentId &&
@@ -466,7 +480,12 @@ export function codemodeExpandedBody(
 		}
 	}
 	const output = ordered
-		? ""
+		? codemodeOutputPreview(
+				ordered
+					.filter(({ callIndex, output }) => !showOnChild(calls[callIndex]!.id as string, output))
+					.map(({ output }) => output)
+					.join("\n\n"),
+			)
 		: codemodeOutputText(
 				result,
 				hashes.size || commands.size
@@ -476,18 +495,11 @@ export function codemodeExpandedBody(
 							const id =
 								exactId ?? (heading ? commands.get(commandFromHeading(heading)) : undefined);
 							if (!id) return false;
-							// 执行事件给出的结果包含退出码等信息，脚本打印的内容只用来补缺或替换截断预览。
-							const captured = outputs.get(id)?.output;
-							if (!captured || captured.endsWith("… (output truncated)")) {
-								const preview = sanitizeToolResultText(display, 16_384).trimEnd();
-								if (preview && (!moved.has(id) || moved.get(id)!.length < preview.length))
-									moved.set(id, preview);
-							}
-							return Boolean(captured || moved.has(id));
+							return showOnChild(id, codemodeOutputPreview(display));
 						}
 					: undefined,
 			);
-	const parts = calls.map((call, index) => {
+	const parts = calls.map((call) => {
 		const name = oneLine(String(call?.name ?? "tool"));
 		const id = typeof call?.id === "string" ? call.id : "";
 		const io = ioByCallId?.get(id);
@@ -500,14 +512,8 @@ export function codemodeExpandedBody(
 			(args === undefined ? fallbackCallInput(call?.args) : formatCodemodeCallInput(args));
 		const error =
 			typeof call?.error === "string" ? sanitizeToolResultText(call.error).trimEnd() : "";
-		const savedOutput = outputs.get(id)?.output;
-		const captured =
-			moved.get(id) ??
-			(savedOutput?.endsWith("… (output truncated)")
-				? (ordered?.[index] ?? savedOutput)
-				: (savedOutput ?? ordered?.[index]));
+		const captured = outputs.get(id);
 		const output =
-			(status === "error" && (savedOutput || error)) ||
 			captured ||
 			error ||
 			(captured === ""

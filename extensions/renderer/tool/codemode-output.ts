@@ -171,18 +171,23 @@ function numberedTextItems(body: string): string[] | undefined {
 
 type HistoricalCall = { name: unknown; subject?: string };
 
+export function codemodeOutputPreview(output: string): string {
+	const preview = sanitizeToolResultText(output, PREVIEW_CHARS).trimEnd();
+	return output.length > PREVIEW_CHARS ? `${preview}\n… (output truncated)` : preview;
+}
+
+// Keep print order even when asynchronous TaskCreate receipts arrive out of call order.
 export function historicalCodemodeOutputs(
 	raw: string,
 	code: unknown,
 	calls: readonly HistoricalCall[],
-): string[] | undefined {
+): { callIndex: number; output: string }[] | undefined {
 	if (raw.length > PARSE_CHARS || calls.length === 0) return;
 	const items = numberedTextItems(raw) ?? (calls.length === 1 ? [raw] : []);
 	if (items.length !== calls.length) return;
 	const plan = printedCalls(code, calls.length);
-	let outputs: string[];
 	if (plan?.every((call, i) => call.name === calls[i]?.name)) {
-		outputs = plan.map(({ name, projection }, i) => {
+		const outputs = plan.map(({ name, projection }, i) => {
 			const item = items[i]!;
 			// `value?.output` prints shell stdout directly, even when it happens to be JSON.
 			if (projection === "stdout") return item;
@@ -205,29 +210,26 @@ export function historicalCodemodeOutputs(
 			}
 			return formatValue(value, 0);
 		});
-	} else {
-		// Asynchronous map callbacks can print in completion order. The acknowledgment names its task.
-		const subjects = new Map<string, string>();
-		for (const item of items) {
-			const subject = /^Task #\d+ created successfully: ([^\n]+)$/.exec(item.trimEnd())?.[1];
-			if (!subject || subjects.has(subject)) return;
-			subjects.set(subject, item);
-		}
-		const used = new Set<string>();
-		outputs = [];
-		for (const call of calls) {
-			const { name, subject } = call;
-			if (name !== "TaskCreate" || !subject || used.has(subject)) return;
-			const output = subjects.get(subject);
-			if (output === undefined) return;
-			used.add(subject);
-			outputs.push(output);
-		}
+		return outputs.map((output, callIndex) => ({
+			callIndex,
+			output: codemodeOutputPreview(output),
+		}));
 	}
-	return outputs.map((output) => {
-		const preview = sanitizeToolResultText(output, PREVIEW_CHARS).trimEnd();
-		return output.length > PREVIEW_CHARS ? `${preview}\n… (output truncated)` : preview;
-	});
+	const bySubject = new Map<string, number>();
+	for (const [i, { name, subject }] of calls.entries()) {
+		if (name !== "TaskCreate" || !subject || bySubject.has(subject)) return;
+		bySubject.set(subject, i);
+	}
+	const outputs = [];
+	for (const item of items) {
+		const subject = /^Task #\d+ created successfully: ([^\n]+)$/.exec(item.trimEnd())?.[1];
+		if (!subject) return;
+		const callIndex = bySubject.get(subject);
+		if (callIndex === undefined) return;
+		bySubject.delete(subject);
+		outputs.push({ callIndex, output: codemodeOutputPreview(item) });
+	}
+	return outputs;
 }
 
 function formatTextItems(body: string, take?: TakeOutput): string {
