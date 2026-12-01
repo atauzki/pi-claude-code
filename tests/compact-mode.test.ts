@@ -12,6 +12,7 @@ import {
 	createGrepToolDefinition,
 	createReadToolDefinition,
 	createWriteToolDefinition,
+	InteractiveMode,
 	initTheme,
 	ToolExecutionComponent,
 	UserMessageComponent,
@@ -38,6 +39,7 @@ import {
 	buildMessageSummary,
 	installCompactMode,
 	isCompactAssistantComponent,
+	isCompactRoundTail,
 	markCompactRoundToolExpanded,
 	refreshCompactModeComponents,
 	setHoveredCompactAssistant,
@@ -4187,6 +4189,69 @@ test("compact session start rebuilds the mounted history only when it changes", 
 				config.mode = previousMode;
 			}
 		});
+	}
+});
+
+test("compact batches Pi startup replay and separates rounds at mounted user messages", async () => {
+	const previousMode = config.mode;
+	const { pi, ctx, emit } = extensionRuntime();
+	const chat = new Container();
+	const tui = { children: [chat], requestRender() {} };
+	const context = {
+		...ctx,
+		isIdle: () => true,
+		ui: {
+			...ctx.ui,
+			onTerminalInput: () => () => {},
+			setWidget: (_id: string, factory?: (root: typeof tui) => unknown) => factory?.(tui),
+		},
+	};
+	const host = { ui: tui, chatContainer: chat } as unknown as InteractiveMode;
+	const prototype = InteractiveMode.prototype;
+	const original = prototype.renderInitialMessages;
+	let freshToolRefreshes = 0;
+	const replay = () => {
+		for (const [index, toolId] of ["history-a", "history-b"].entries()) {
+			chat.addChild(new UserMessageComponent(`Question ${index + 1}`));
+			const message = {
+				...toolCallMessage(index + 1),
+				stopReason: "toolUse",
+				content: [{ type: "toolCall", id: toolId, name: "bash", arguments: { command: "pwd" } }],
+			} as AssistantMessage;
+			chat.addChild(new AssistantMessageComponent(message, true));
+			const bash = tool("bash", toolId, { command: "pwd" });
+			chat.addChild(bash);
+			bash.updateResult({ content: [{ type: "text", text: toolId }], isError: false });
+			const updateDisplay = bash.updateDisplay;
+			bash.updateDisplay = () => {
+				freshToolRefreshes++;
+				updateDisplay.call(bash);
+			};
+			assert.equal(chat.children.some(isCompactRoundTail), false, "defer tails until mounted");
+		}
+	};
+	try {
+		prototype.renderInitialMessages = replay;
+		claudeCodeStyleExtension(pi, { mode: "compact" });
+		await emit("session_start", { reason: "startup" }, context);
+		assert.notEqual(prototype.renderInitialMessages, replay);
+		prototype.renderInitialMessages.call(host);
+		assert.equal(prototype.renderInitialMessages, replay, "startup wrapper is one-shot");
+		assert.equal(freshToolRefreshes, 0, "tool cards initialized during replay stay intact");
+		const tails = chat.children.filter(isCompactRoundTail);
+		assert.equal(tails.length, 2);
+		const lines = renderText(chat).join("\n");
+		assert.match(
+			lines,
+			/Question 1[\s\S]*Ran for [^\n]*bash×1[\s\S]*Question 2[\s\S]*Ran for [^\n]*bash×1/,
+		);
+		assert.doesNotMatch(lines, /Running|bash×2/);
+		await new Promise<void>((resolve) => setTimeout(resolve, 0));
+		assert.deepEqual(chat.children.filter(isCompactRoundTail), tails);
+	} finally {
+		await emit("session_shutdown", {}, context);
+		prototype.renderInitialMessages = original;
+		config.mode = previousMode;
 	}
 });
 

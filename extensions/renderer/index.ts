@@ -44,6 +44,7 @@ import {
 	installStickyPromptPatches,
 	setStickyPromptTheme,
 } from "./mouse/sticky-prompt.ts";
+import { interceptStartupReplay } from "./startup-replay.ts";
 import { installStreamThrottle } from "./stream-throttle.ts";
 import { setCodeBlockTheme } from "./tool/code-block.ts";
 import { CodemodeIoStore } from "./tool/codemode-io.ts";
@@ -162,6 +163,7 @@ export default function (
 	// 捕获的 ctx，回调里再读旧 ctx 会抛未捕获异常。统一登记、取消并吞错
 	// （cc-my-pi `e4af1d6` #10 口径）。
 	const deferredSessionWork = new Set<ReturnType<typeof setTimeout>>();
+	let cancelStartupReplay: (() => void) | undefined;
 	const scheduleDeferred = (work: () => void, delayMs = 0): void => {
 		const timer = setTimeout(() => {
 			deferredSessionWork.delete(timer);
@@ -174,6 +176,8 @@ export default function (
 		deferredSessionWork.add(timer);
 	};
 	const cancelDeferredSessionWork = (): void => {
+		cancelStartupReplay?.();
+		cancelStartupReplay = undefined;
 		for (const timer of deferredSessionWork) clearTimeout(timer);
 		deferredSessionWork.clear();
 	};
@@ -349,7 +353,7 @@ export default function (
 		});
 	});
 
-	pi.on("session_start", async (_event, ctx) => {
+	pi.on("session_start", async (event, ctx) => {
 		codemodeIo.clear();
 		// 配置文件损坏时启动 toast 一次（消费即清，修好后不再打扰）。
 		try {
@@ -414,9 +418,18 @@ export default function (
 		// /resume 与 /reload 进入 session_start 时通常已经挂载了历史组件。
 		const tui = getToolMouseTui();
 		const wasCompact = config.mode === "compact";
-		const mounted = refreshCompactModeComponents(tui);
+		let mounted = refreshCompactModeComponents(tui);
 		hooks.compactMode.sync(ctx);
 		refreshTranscriptGutter(tui);
+		cancelStartupReplay?.();
+		cancelStartupReplay = undefined;
+		if (event?.reason === "startup" && wasCompact) {
+			cancelStartupReplay = interceptStartupReplay(tui, (chat, render) => {
+				cancelStartupReplay = undefined;
+				mounted = hooks.compactMode.replayStartup(ctx, chat, render);
+				refreshTranscriptGutter(tui);
+			});
+		}
 		scheduleDeferred(() => {
 			const currentTui = getToolMouseTui();
 			const current = refreshCompactModeComponents(currentTui);

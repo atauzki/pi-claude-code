@@ -11,7 +11,11 @@
  * - issue 由 `drainCompatIssues()` 在 session_start 后统一提示一次。
  * - 升级 Pi 后如果只剩少量不兼容，优先改这个文件，而不是散落各处。
  */
-import { AssistantMessageComponent, ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import {
+	AssistantMessageComponent,
+	InteractiveMode,
+	ToolExecutionComponent,
+} from "@earendil-works/pi-coding-agent";
 import { Container, Markdown } from "@earendil-works/pi-tui";
 
 export type CompatIssue = {
@@ -49,6 +53,12 @@ export const PATCH_BETS: readonly PatchBet[] = [
 		depends:
 			"ToolExecutionComponent.prototype.render / updateDisplay / contentBox / children / expanded / toolCallId",
 		since: "1.4.0",
+	},
+	{
+		feature: "startup-replay",
+		source: "packages/coding-agent/src/modes/interactive/interactive-mode.ts",
+		depends: "InteractiveMode.prototype.renderInitialMessages (sync) / ui / chatContainer",
+		since: "1.7.0",
 	},
 	{
 		feature: "assistant-message",
@@ -166,6 +176,14 @@ function prototypeWith(ctor: any, methods: readonly string[], feature: string): 
 		}
 	}
 	return prototype;
+}
+
+// Optional optimization: older Pi versions keep the ordinary rendering path.
+export function getStartupReplayPrototype():
+	| Pick<InteractiveMode, "renderInitialMessages">
+	| undefined {
+	const prototype = InteractiveMode?.prototype;
+	return typeof prototype?.renderInitialMessages === "function" ? prototype : undefined;
 }
 
 export function getToolExecutionPrototype(): any | undefined {

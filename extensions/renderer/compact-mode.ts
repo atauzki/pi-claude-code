@@ -146,6 +146,8 @@ export function isCompactAssistantComponent(value: unknown): boolean {
 }
 
 export type CompactModeHooks = {
+	/** 构造历史组件后，按最终挂载顺序批量渲染。 */
+	replayStartup(ctx: any, chat: object, render: () => void): readonly object[];
 	/** 会话事件后同步：所有权、全局展开状态、已挂载组件。 */
 	sync(ctx: any): void;
 	/** 重绘所有被跟踪的 assistant/tool 组件（模式切换用）。 */
@@ -330,6 +332,10 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	// Pi 内部接口缺失：整套 compact 补丁放弃安装，回退原生渲染。
 	if (!assistantPrototype || !toolPrototype) {
 		return {
+			replayStartup(_ctx, _chat, render) {
+				render();
+				return [];
+			},
 			sync() {},
 			refresh() {},
 			assertOwnership() {},
@@ -764,6 +770,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		rounds: Set<CompactRound>;
 	};
 	let appearanceLayout: TailLayout | undefined;
+	let startupTools: Set<object> | undefined;
 	let replay:
 		| (TailLayout & {
 				collecting: boolean;
@@ -1714,6 +1721,8 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		if (!patch.active || config.mode !== "compact") {
 			return passThroughAssistant(this, message, isStreaming);
 		}
+		// Pi 构造 assistant 时还没挂到 chat。等按最终顺序重建，才能识别跨用户消息的边界。
+		if (startupTools) return undefined;
 		if (!self.contentContainer || typeof self.contentContainer.clear !== "function") {
 			return passThroughAssistant(this, message, isStreaming);
 		}
@@ -1893,7 +1902,8 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		if (!patch.active) return result;
 		trackedToolComponents.add(this);
 		replay?.tools.set(id, this);
-		if (config.mode === "compact") syncTailForTool(id);
+		if (startupTools) startupTools.add(this);
+		else if (config.mode === "compact") syncTailForTool(id);
 		return result;
 	};
 
@@ -1945,7 +1955,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	toolPrototype.updateDisplay = patch.toolInstalledUpdateDisplay;
 	patchRegistry.install(COMPACT_MODE_PATCH_KEY, patch);
 
-	const syncGlobalExpanded = (ctx: any): void => {
+	const syncGlobalExpanded = (ctx: any, freshTools?: Set<object>): void => {
 		let globalExpanded = false;
 		try {
 			globalExpanded = ctx?.ui?.getToolsExpanded?.() === true;
@@ -1953,10 +1963,13 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			// 测试或无 UI 上下文时保持折叠。
 		}
 		for (const component of trackedAssistantComponents) component.expanded = globalExpanded;
-		for (const component of trackedToolComponents) component.expanded = globalExpanded;
+		for (const component of trackedToolComponents) {
+			if (component.expanded !== globalExpanded) freshTools?.delete(component);
+			component.expanded = globalExpanded;
+		}
 	};
 
-	const rebuild = (): void => {
+	const rebuild = (freshTools?: ReadonlySet<object>): void => {
 		if (config.mode === "compact")
 			replay = {
 				locations: new Map(),
@@ -1969,7 +1982,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			resetRounds();
 			patch.assertAssistantOwnership();
 			if (config.mode !== "compact") hoveredAssistantComponent = undefined;
-			refreshTrackedComponents();
+			refreshTrackedComponents(freshTools);
 			settleTrailingRound();
 			if (replay) {
 				replay.collecting = false;
@@ -1989,14 +2002,33 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		}
 	};
 
+	const sync = (ctx: any, freshTools?: Set<object>): void => {
+		if (!patch.active) return;
+		uiRef = ctx?.ui;
+		if (typeof ctx?.isIdle === "function") idleRef = () => ctx.isIdle() === true;
+		if (config.mode === "compact") syncGlobalExpanded(ctx, freshTools);
+		rebuild(freshTools);
+	};
+
 	return {
-		sync(ctx: any) {
-			if (!patch.active) return;
-			uiRef = ctx?.ui;
-			if (typeof ctx?.isIdle === "function") idleRef = () => ctx.isIdle() === true;
-			if (config.mode === "compact") syncGlobalExpanded(ctx);
-			rebuild();
+		replayStartup(ctx, chat, render) {
+			if (!patch.active || config.mode !== "compact" || startupTools) {
+				render();
+				return [];
+			}
+			patch.assertAssistantOwnership();
+			const freshTools = new Set<object>();
+			startupTools = freshTools;
+			try {
+				render();
+			} finally {
+				startupTools = undefined;
+			}
+			const mounted = collectMountedComponents(chat);
+			sync(ctx, freshTools);
+			return mounted;
 		},
+		sync,
 		refresh() {
 			if (patch.active) rebuild();
 		},
@@ -2050,7 +2082,7 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 	};
 }
 
-function refreshTrackedComponents(): void {
+function refreshTrackedComponents(freshTools?: ReadonlySet<object>): void {
 	for (const component of [...trackedAssistantComponents]) {
 		try {
 			if (config.mode !== "compact") detachAssistantExpansion(component);
@@ -2060,6 +2092,8 @@ function refreshTrackedComponents(): void {
 		}
 	}
 	for (const component of [...trackedToolComponents]) {
+		// 启动重放刚用当前 renderer 建好卡片，只有展开状态变化的需要回刷。
+		if (freshTools?.has(component)) continue;
 		try {
 			// 共享实现负责 updateDisplay；invalidate 属于 compact-mode 的跟踪语义。
 			refreshTranscriptComponent(component);
