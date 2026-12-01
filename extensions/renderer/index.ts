@@ -98,8 +98,7 @@ function refreshCurrentTranscript(ctx?: any, toolGrouping?: ToolGroupingHooks): 
 }
 
 function syncCompactMode(ctx: any): void {
-	refreshCompactModeComponents(getToolMouseTui());
-	compactModeHooks?.sync(ctx);
+	compactModeHooks?.sync(ctx, getToolMouseTui());
 }
 
 function applyStyleMode(mode: CompactStyleMode, ctx: any, toolGrouping?: ToolGroupingHooks): void {
@@ -418,8 +417,7 @@ export default function (
 		// /resume 与 /reload 进入 session_start 时通常已经挂载了历史组件。
 		const tui = getToolMouseTui();
 		const wasCompact = config.mode === "compact";
-		let mounted = refreshCompactModeComponents(tui);
-		hooks.compactMode.sync(ctx);
+		let mounted = hooks.compactMode.sync(ctx, tui);
 		refreshTranscriptGutter(tui);
 		cancelStartupReplay?.();
 		cancelStartupReplay = undefined;
@@ -432,22 +430,11 @@ export default function (
 		}
 		scheduleDeferred(() => {
 			const currentTui = getToolMouseTui();
-			const current = refreshCompactModeComponents(currentTui);
-			if (
-				wasCompact &&
-				config.mode === "compact" &&
-				currentTui === tui &&
-				mounted.length > 0 &&
-				mounted.length === current.length &&
-				mounted.every((component, index) => component === current[index])
-			) {
-				// 同一批组件已重建。compact-thinking 仍可能在 session_start 中改过补丁链。
-				hooks.compactMode.assertOwnership();
-			} else {
-				// 独立启动的历史回放晚于 session_start，须同步新挂载的组件。
-				hooks.compactMode.sync(ctx);
-			}
-			hooks.compactMode.settleIdleRound();
+			hooks.compactMode.sync(
+				ctx,
+				currentTui,
+				wasCompact && currentTui === tui ? mounted : undefined,
+			);
 		});
 		scheduleSessionRender(() => {
 			hooks.toolGrouping.refresh(getToolMouseTui());

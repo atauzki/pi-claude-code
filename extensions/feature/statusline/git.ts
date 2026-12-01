@@ -167,15 +167,11 @@ export const MAX_GIT_POLL_INTERVAL_MS = 30_000;
  * 快照无变化或采集失败时指数退避（×2，上限 30s），有变化立即恢复基准；
  * 无变化不调 onUpdate（省一次 footer 重绘）。
  *
- * 返回停表函数（另带 `refresh` 立即刷一次、`refreshIfIdle` 忙则丢弃，
- * 抄 cc-my-pi `refresh-coordinator` 的 run/runIfIdle 语义，供工具结束等
- * 事件驱动刷新；测试旧用法 `stop()` 保持兼容）。
+ * 返回停表函数，附带供工具结束等事件调用的空闲刷新入口。
  */
 export interface GitPoller {
 	(): void;
-	/** 立即采一次（单飞行：采集中则顺延到下一拍，不丢弃）。 */
-	refresh(): void;
-	/** 仅空闲时立即采一次；采集中/已停止则丢弃（事件驱动防抖）。 */
+	/** 有下一拍待执行时立即采集；采集中或已停止时跳过。 */
 	refreshIfIdle(): void;
 }
 
@@ -209,25 +205,14 @@ export function startGitPoller(
 		}
 	};
 
-	const schedule = () => {
-		if (stopped || once || timer !== null) return;
-		timer = setTimeout(() => void tick(), delay);
-		(timer as unknown as { unref?: () => void }).unref?.();
-	};
-
 	const tick = async () => {
 		timer = null;
-		if (stopped || active !== null) {
-			schedule();
-			return;
-		}
-		if (!probeAlive()) {
+		if (stopped || !probeAlive()) {
 			stopped = true;
-			if (timer) clearTimeout(timer);
-			timer = null;
 			return;
 		}
 		active = new AbortController();
+		let changed = false;
 		try {
 			const snapshot = await collect(cwd, active.signal);
 			if (stopped) return;
@@ -236,48 +221,36 @@ export function startGitPoller(
 				return;
 			}
 			const key = JSON.stringify(snapshot);
-			// 采集失败（空快照）或快照无变化：退避，不打扰渲染。
-			if (snapshot.branch === null || key === lastKey) {
-				delay = Math.min(MAX_GIT_POLL_INTERVAL_MS, Math.max(intervalMs, delay * 2));
-			} else {
-				delay = intervalMs;
+			if (snapshot.branch !== null && key !== lastKey) {
 				lastKey = key;
-				try {
-					onUpdate(snapshot);
-				} catch {
-					// ignore listener errors
-				}
+				changed = true;
+				onUpdate(snapshot);
 			}
 		} catch {
-			delay = Math.min(MAX_GIT_POLL_INTERVAL_MS, Math.max(intervalMs, delay * 2));
+			// 采集失败时退避，监听器失败时仍按快照变化调度。
 		} finally {
 			active = null;
+			if (!stopped && !once) {
+				delay = changed
+					? intervalMs
+					: Math.min(MAX_GIT_POLL_INTERVAL_MS, Math.max(intervalMs, delay * 2));
+				timer = setTimeout(() => void tick(), delay);
+				timer.unref?.();
+			}
 		}
-		schedule();
 	};
 
-	void tick();
 	const stop = () => {
 		stopped = true;
-		if (timer) clearTimeout(timer);
+		if (timer !== null) clearTimeout(timer);
 		timer = null;
 		active?.abort();
 	};
-	/** 有待执行的定时拍则提前到现在（采集中时 tick 内部顺延，不丢弃）。 */
-	const refresh = () => {
-		if (stopped || once) return;
-		if (timer) {
-			clearTimeout(timer);
-			timer = null;
-		}
-		void tick();
-	};
-	/** 仅完全空闲（无待采定时器、无采集中任务）才立即采一次，否则丢弃。 */
 	const refreshIfIdle = () => {
-		if (stopped || active !== null || timer === null) return;
+		if (timer === null) return;
 		clearTimeout(timer);
-		timer = null;
 		void tick();
 	};
-	return Object.assign(stop, { refresh, refreshIfIdle });
+	void tick();
+	return Object.assign(stop, { refreshIfIdle });
 }

@@ -260,13 +260,11 @@ test("git poller: one-shot mode publishes once and ignores refresh requests", as
 		{ once: true },
 	);
 	try {
-		stop.refresh();
 		stop.refreshIfIdle();
 		assert.equal(calls, 1);
 		assert.equal(seen.length, 0);
 		resolveSnapshot({ ...EMPTY_GIT_SNAPSHOT, branch: "main" });
 		await new Promise((resolve) => setImmediate(resolve));
-		stop.refresh();
 		stop.refreshIfIdle();
 		await new Promise((resolve) => setTimeout(resolve, 10));
 		assert.equal(calls, 1);

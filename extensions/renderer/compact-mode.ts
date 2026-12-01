@@ -148,8 +148,8 @@ export function isCompactAssistantComponent(value: unknown): boolean {
 export type CompactModeHooks = {
 	/** 构造历史组件后，按最终挂载顺序批量渲染。 */
 	replayStartup(ctx: any, chat: object, render: () => void): readonly object[];
-	/** 会话事件后同步：所有权、全局展开状态、已挂载组件。 */
-	sync(ctx: any): void;
+	/** 收集已挂载组件并同步。compact 下若与上次快照一致，仅检查补丁归属并收尾。 */
+	sync(ctx: any, root?: unknown, previous?: readonly object[]): readonly object[];
 	/** 重绘所有被跟踪的 assistant/tool 组件（模式切换用）。 */
 	refresh(): void;
 	/** compact 模式下重新认领 assistant patch（位于 compact-thinking 之上）。 */
@@ -336,7 +336,9 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 				render();
 				return [];
 			},
-			sync() {},
+			sync(_ctx, root) {
+				return collectMountedComponents(root);
+			},
 			refresh() {},
 			assertOwnership() {},
 			refreshToolCallMessage() {},
@@ -2002,12 +2004,29 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 		}
 	};
 
-	const sync = (ctx: any, freshTools?: Set<object>): void => {
-		if (!patch.active) return;
+	const syncMounted = (
+		ctx: any,
+		root: unknown,
+		{ previous, freshTools }: { previous?: readonly object[]; freshTools?: Set<object> } = {},
+	): readonly object[] => {
+		const mounted = collectMountedComponents(root);
+		if (!patch.active) return mounted;
+		if (
+			config.mode === "compact" &&
+			previous?.length &&
+			previous.length === mounted.length &&
+			previous.every((component, index) => component === mounted[index])
+		) {
+			// compact-thinking 可能在两次同步之间改过补丁链。
+			patch.assertAssistantOwnership();
+			settleTrailingRound();
+			return mounted;
+		}
 		uiRef = ctx?.ui;
 		if (typeof ctx?.isIdle === "function") idleRef = () => ctx.isIdle() === true;
 		if (config.mode === "compact") syncGlobalExpanded(ctx, freshTools);
 		rebuild(freshTools);
+		return mounted;
 	};
 
 	return {
@@ -2024,11 +2043,11 @@ export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHoo
 			} finally {
 				startupTools = undefined;
 			}
-			const mounted = collectMountedComponents(chat);
-			sync(ctx, freshTools);
-			return mounted;
+			return syncMounted(ctx, chat, { freshTools });
 		},
-		sync,
+		sync(ctx, root, previous) {
+			return syncMounted(ctx, root, { previous });
+		},
 		refresh() {
 			if (patch.active) rebuild();
 		},
