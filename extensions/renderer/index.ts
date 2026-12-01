@@ -411,19 +411,31 @@ export default function (
 		setCodeBlockTheme(ctx.ui.theme);
 		setStickyPromptTheme(ctx.ui.theme);
 		ctx.ui.setStatus("ccstyle", undefined);
-		// 先收集 resume transcript，再同步 compact 补丁与全局展开状态。
-		syncCompactMode(ctx);
-		// transcript 右内缩：resume 时消息已在树上，立即补扫一次；tui 引用或
-		// 组件未就位时由下一帧的 scheduleSessionRender 兜底。
-		refreshTranscriptGutter(getToolMouseTui());
-		// compact-thinking 的 session_start 处理在本 handler 之后执行（在其之上再装
-		// 一层 updateContent）；延迟再同步一次，保证 compact 补丁最终位于外层。
-		// 历史回放也在这之后跑完：sync 末尾按 ctx.isIdle() 收尾末尾回合，
-		// 它没有后续消息，不收就会停在 Running。
-		scheduleDeferred(() => syncCompactMode(ctx));
-		// 历史回放发生在 session_start 之后，延迟到回放结束再收尾最后一个回合，
-		// 否则它没有后续消息，摘要行会停在 Running。
-		scheduleDeferred(() => compactModeHooks?.settleIdleRound());
+		// /resume 与 /reload 进入 session_start 时通常已经挂载了历史组件。
+		const tui = getToolMouseTui();
+		const wasCompact = config.mode === "compact";
+		const mounted = refreshCompactModeComponents(tui);
+		hooks.compactMode.sync(ctx);
+		refreshTranscriptGutter(tui);
+		scheduleDeferred(() => {
+			const currentTui = getToolMouseTui();
+			const current = refreshCompactModeComponents(currentTui);
+			if (
+				wasCompact &&
+				config.mode === "compact" &&
+				currentTui === tui &&
+				mounted.length > 0 &&
+				mounted.length === current.length &&
+				mounted.every((component, index) => component === current[index])
+			) {
+				// 同一批组件已重建。compact-thinking 仍可能在 session_start 中改过补丁链。
+				hooks.compactMode.assertOwnership();
+			} else {
+				// 独立启动的历史回放晚于 session_start，须同步新挂载的组件。
+				hooks.compactMode.sync(ctx);
+			}
+			hooks.compactMode.settleIdleRound();
+		});
 		scheduleSessionRender(() => {
 			hooks.toolGrouping.refresh(getToolMouseTui());
 			refreshTranscriptGutter(getToolMouseTui());

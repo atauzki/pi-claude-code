@@ -294,23 +294,23 @@ function ensureAssistantSetExpanded(component: any): void {
 	component.setExpanded = installed;
 }
 
-function collectMountedComponents(root: any): void {
-	if (!root || typeof root !== "object") return;
-	const assistants = new Set<any>();
-	const tools = new Set<any>();
+function collectMountedComponents(root: any): object[] {
+	if (!root || typeof root !== "object") return [];
+	const assistants: any[] = [];
+	const tools: any[] = [];
 	walkComponentTree(root, (value: any) => {
 		if (isAssistantComponent(value)) {
-			assistants.add(value);
+			assistants.push(value);
 			// 仅在 compact 模式给实例装 setExpanded，避免 on/off 下 Ctrl+O/mouse 回归。
 			if (config.mode === "compact") ensureAssistantSetExpanded(value);
 		} else if (isToolComponent(value)) {
-			tools.add(value);
+			tools.push(value);
 		}
 	});
 	// 扫到组件才替换跟踪表。面板/custom UI 打开时 root 往往扫不到 transcript，
 	// 若此时清空会丢掉 live updateContent/updateDisplay 已登记的实例，
 	// /ccstyle 切换就只能靠 /reload 重建。
-	if (assistants.size > 0 || tools.size > 0) {
+	if (assistants.length > 0 || tools.length > 0) {
 		trackedAssistantComponents.clear();
 		trackedToolComponents.clear();
 		for (const component of assistants) trackedAssistantComponents.add(component);
@@ -318,6 +318,7 @@ function collectMountedComponents(root: any): void {
 	} else if (config.mode === "compact") {
 		for (const component of trackedAssistantComponents) ensureAssistantSetExpanded(component);
 	}
+	return [...assistants, ...tools];
 }
 
 export function installCompactMode(deps: CompactModeInstallDeps): CompactModeHooks {
@@ -2069,7 +2070,7 @@ function refreshTrackedComponents(): void {
 	}
 }
 
-/** 供 renderer/index.ts 在 session 事件后收集 /reload 重建的组件。 */
-export function refreshCompactModeComponents(root: any): void {
-	collectMountedComponents(root);
+/** 收集已挂载组件并返回按重放顺序排列的实例，用于识别会话切换后的同一棵树。 */
+export function refreshCompactModeComponents(root: any): readonly object[] {
+	return collectMountedComponents(root);
 }

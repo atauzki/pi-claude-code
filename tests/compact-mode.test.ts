@@ -4136,6 +4136,60 @@ test("refreshMountedTranscript asserts compact ownership before redraw (resume w
 	}
 });
 
+test("compact session start rebuilds the mounted history only when it changes", async (t) => {
+	for (const placement of ["already mounted", "replaced", "mounted late"] as const) {
+		await t.test(placement, async () => {
+			const previousMode = config.mode;
+			const { pi, ctx, emit } = extensionRuntime();
+			const chat = new Container();
+			const root = { children: [chat], requestRender() {} };
+			const context = {
+				...ctx,
+				isIdle: () => true,
+				ui: {
+					...ctx.ui,
+					onTerminalInput: () => () => {},
+					setWidget: (_id: string, factory?: (tui: typeof root) => unknown) => factory?.(root),
+				},
+			};
+			const instrument = (component: any) => {
+				let replays = 0;
+				component.updateContent = function (this: any, ...args: any[]) {
+					replays++;
+					return (AssistantMessageComponent.prototype as any).updateContent.apply(this, args);
+				};
+				return () => replays;
+			};
+			const initial = new AssistantMessageComponent(toolCallMessage(1), true);
+			const replacement = new AssistantMessageComponent(toolCallMessage(2), true);
+			try {
+				claudeCodeStyleExtension(pi, { mode: "compact" });
+				if (placement !== "mounted late") chat.addChild(initial);
+				const countInitial = instrument(initial);
+				const countReplacement = instrument(replacement);
+
+				await emit("session_start", { reason: "resume" }, context);
+				assert.equal(countInitial(), placement === "mounted late" ? 0 : 1);
+				if (placement !== "already mounted") {
+					chat.clear();
+					chat.addChild(replacement);
+				}
+				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+				assert.equal(countInitial(), placement === "mounted late" ? 0 : 1);
+				assert.equal(countReplacement(), placement === "already mounted" ? 0 : 1);
+				const lines = renderText(chat).join("\n");
+				assert.match(lines, /bash×1/);
+				assert.doesNotMatch(lines, /Running/);
+			} finally {
+				await emit("session_shutdown", {}, context);
+				setToolMouseTui(null);
+				config.mode = previousMode;
+			}
+		});
+	}
+});
+
 test("session_start and session_tree keep the compact patch outermost over compact-thinking", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "pi-compact-mode-"));
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
