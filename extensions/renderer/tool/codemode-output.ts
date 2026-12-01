@@ -8,7 +8,7 @@ export function codemodeOutputHash(text: string): string | undefined {
 	return createHash("sha256").update(body).digest("base64url");
 }
 
-const PREVIEW_CHARS = 16_384;
+export const PREVIEW_CHARS = 16_384;
 // Parse beyond the display limit so a long but complete JSON result still renders as text.
 const PARSE_CHARS = 128_000;
 const MAX_NESTING = 12;
@@ -237,13 +237,31 @@ function formatTextItems(body: string, take?: TakeOutput): string {
 	const items = numberedTextItems(body);
 	if (!items) {
 		if (take) {
-			const lines = body.split("\n");
-			const starts = lines.flatMap((line, index) => (COMMAND_HEADING.test(line) ? [index] : []));
-			if (starts.length > 1) {
-				const sections = [lines.slice(0, starts[0]).join("\n")];
-				const entries = starts.map((start, i) => lines.slice(start, starts[i + 1]).join("\n"));
-				const kept = entries.map((entry) => formatItem(entry, take));
-				if (kept.some((entry) => !entry)) return [...sections, ...kept].filter(Boolean).join("\n");
+			let offset = 0;
+			let first = -1;
+			let start = -1;
+			let consumed = false;
+			const kept: string[] = [];
+			for (const line of body.split("\n")) {
+				if (COMMAND_HEADING.test(line)) {
+					if (start === -1) first = offset;
+					else {
+						const entry = formatItem(body.slice(start, offset - 1), take);
+						if (entry) kept.push(entry);
+						else consumed = true;
+					}
+					start = offset;
+				}
+				offset += line.length + 1;
+			}
+			if (start !== first) {
+				const last = formatItem(body.slice(start), take);
+				if (last) kept.push(last);
+				if (consumed || !last) {
+					const preamble = body.slice(0, Math.max(0, first - 1));
+					if (preamble) kept.unshift(preamble);
+					return kept.join("\n");
+				}
 			}
 		}
 		return formatItem(body, take);
@@ -262,17 +280,14 @@ export function formatCodemodeScriptOutput(
 	if (raw.length > PARSE_CHARS) return `${sanitizeToolResultText(raw, PREVIEW_CHARS).trimEnd()}…`;
 	const error = failed ? [...raw.matchAll(/^Script error:\n/gm)].at(-1) : undefined;
 	const output = error ? raw.slice(0, error.index).trimEnd() : raw;
-	const logStart = /^<console_output>\n/m.exec(output);
-	const logEnd = /^<\/console_output>$/gm;
-	if (logStart) logEnd.lastIndex = logStart.index + logStart[0].length;
-	const logClose = logStart ? logEnd.exec(output) : null;
+	// Match the first opener even without a closer, so malformed output is scanned only once.
+	const log = /^<console_output>\n(?:([\s\S]*?)^<\/console_output>$)?/m.exec(output);
 	const sections: string[] = [];
-	if (logStart && logClose) {
-		sections.push(formatTextItems(output.slice(0, logStart.index).trimEnd(), take));
-		const logText = output.slice(logStart.index + logStart[0].length, logClose.index).trimEnd();
-		const keptLogs = formatItem(logText, take, true);
+	if (log?.[1] !== undefined) {
+		sections.push(formatTextItems(output.slice(0, log.index).trimEnd(), take));
+		const keptLogs = formatItem(log[1].trimEnd(), take, true);
 		if (keptLogs) sections.push(`Console:\n${keptLogs}`);
-		sections.push(output.slice(logClose.index + logClose[0].length).trimStart());
+		sections.push(output.slice(log.index + log[0].length).trimStart());
 	} else {
 		sections.push(formatTextItems(output, take));
 	}

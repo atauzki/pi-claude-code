@@ -20,7 +20,6 @@ import {
 	type CompactModeHooks,
 	type CompactThinkingQuery,
 	installCompactMode,
-	refreshCompactModeComponents,
 } from "./compact-mode.ts";
 import {
 	type DefaultModeHooks,
@@ -91,8 +90,7 @@ function refreshCurrentTranscript(ctx?: any, toolGrouping?: ToolGroupingHooks): 
 	refreshSubagentNotifications(tui);
 	refreshUserMessages(tui);
 	refreshDottedParagraphs(tui);
-	refreshCompactModeComponents(tui);
-	compactModeHooks?.refresh();
+	compactModeHooks?.refresh(tui);
 	tui?.requestRender?.(true);
 	ctx?.ui?.requestRender?.(true);
 }

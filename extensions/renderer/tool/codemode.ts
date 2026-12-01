@@ -22,6 +22,7 @@ import {
 	codemodeOutputPreview,
 	formatCodemodeScriptOutput,
 	historicalCodemodeOutputs,
+	PREVIEW_CHARS,
 } from "./codemode-output.ts";
 import { readCodemodeSpill } from "./codemode-spill.ts";
 import { mcpToolTitle } from "./mcp-title.ts";
@@ -389,17 +390,17 @@ export function codemodeExpandedBody(
 	const outputs = new Map<string, string>();
 	const hashes = new Map<string, string | null>();
 	const commands = new Map<string, string | null>();
-	const ids = new Set<string>();
-	for (const call of calls) {
+	const errors: string[] = [];
+	for (let i = 0; i < calls.length; i++) {
+		const call = calls[i];
+		const error =
+			typeof call?.error === "string" ? sanitizeToolResultText(call.error).trimEnd() : "";
+		errors[i] = error;
 		if (typeof call?.id !== "string" || call.id.endsWith("/?")) continue;
 		const id = call.id;
-		ids.add(id);
 		const saved = result?.details?.ccstyleCallOutputs?.[id];
-		const legacy = result?.details?.ccstyleChildPreviews?.[id];
 		const io = ioByCallId?.get(id);
-		const captured = io?.output ?? saved?.output ?? legacy?.output;
-		const error =
-			typeof call.error === "string" ? sanitizeToolResultText(call.error).trimEnd() : "";
+		const captured = io?.output ?? saved?.output;
 		const visible = call.status === "error" && error ? captured || error : captured;
 		if (typeof visible === "string") outputs.set(id, visible);
 		const fingerprints = io?.hashes ?? saved?.hashes;
@@ -419,13 +420,6 @@ export function codemodeExpandedBody(
 			) {
 				rememberOwner(commands, args.command.trim(), id);
 			}
-		}
-	}
-	const legacySources = result?.details?.ccstyleOutputSources;
-	if (legacySources && typeof legacySources === "object") {
-		for (const [hash, id] of Object.entries(legacySources)) {
-			if (typeof id === "string" && ids.has(id)) rememberOwner(hashes, hash, id);
-			else if (id === null) hashes.set(hash, null);
 		}
 	}
 	// A match identifies a child; consume the printed item only if that child shows it.
@@ -479,36 +473,38 @@ export function codemodeExpandedBody(
 			}
 		}
 	}
-	const output = ordered
-		? codemodeOutputPreview(
-				ordered
-					.filter(({ callIndex, output, sliced }) => {
-						const id = calls[callIndex]!.id as string;
-						// A slice may be the whole value. Only a complete result fingerprint proves that.
-						if (
-							sliced &&
-							outputs.get(id) !== output &&
-							hashes.get(codemodeOutputHash(output) ?? "") !== id
-						)
-							return true;
-						return !showOnChild(id, output, true);
-					})
-					.map(({ output }) => output)
-					.join("\n\n"),
-			)
-		: codemodeOutputText(
-				result,
-				hashes.size || commands.size
-					? (source, display, heading) => {
-							const hash = hashes.size ? codemodeOutputHash(source) : undefined;
-							const exactId = hash ? hashes.get(hash) : undefined;
-							const id = heading ? commands.get(commandFromHeading(heading)) : exactId;
-							if (!id || (exactId && exactId !== id)) return false;
-							return showOnChild(id, codemodeOutputPreview(display), exactId === id);
-						}
-					: undefined,
-			);
-	const parts = calls.map((call) => {
+	let output: string;
+	if (ordered) {
+		const joined = ordered
+			.filter(({ callIndex, output, sliced }) => {
+				const id = calls[callIndex]!.id as string;
+				// A slice may be the whole value. Only a complete result fingerprint proves that.
+				if (
+					sliced &&
+					outputs.get(id) !== output &&
+					hashes.get(codemodeOutputHash(output) ?? "") !== id
+				)
+					return true;
+				return !showOnChild(id, output, true);
+			})
+			.map(({ output }) => output)
+			.join("\n\n");
+		output = joined.length > PREVIEW_CHARS ? codemodeOutputPreview(joined) : joined.trimEnd();
+	} else {
+		output = codemodeOutputText(
+			result,
+			hashes.size || commands.size
+				? (source, display, heading) => {
+						const hash = hashes.size ? codemodeOutputHash(source) : undefined;
+						const exactId = hash ? hashes.get(hash) : undefined;
+						const id = heading ? commands.get(commandFromHeading(heading)) : exactId;
+						if (!id || (exactId && exactId !== id)) return false;
+						return showOnChild(id, codemodeOutputPreview(display), exactId === id);
+					}
+				: undefined,
+		);
+	}
+	const parts = calls.map((call, i) => {
 		const name = oneLine(String(call?.name ?? "tool"));
 		const id = typeof call?.id === "string" ? call.id : "";
 		const io = ioByCallId?.get(id);
@@ -519,12 +515,10 @@ export function codemodeExpandedBody(
 		const input =
 			io?.input ??
 			(args === undefined ? fallbackCallInput(call?.args) : formatCodemodeCallInput(args));
-		const error =
-			typeof call?.error === "string" ? sanitizeToolResultText(call.error).trimEnd() : "";
 		const captured = outputs.get(id);
 		const output =
 			captured ||
-			error ||
+			errors[i] ||
 			(captured === ""
 				? "(empty)"
 				: running && (!status || status === "running")

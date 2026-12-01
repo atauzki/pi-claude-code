@@ -97,32 +97,34 @@ type ToolExpandedBackgroundPatch = {
 };
 
 function syncToolShell(component: any, shell: "default" | "self" | "native"): void {
+	const box = toolContentBox(component);
+	const { contentText, contentTextRegion, selfRenderContainer } = component;
+	// Replay mounts the native mouse region when the tool has no definition yet.
 	const target =
 		shell === "native"
-			? (component.contentTextRegion ?? component.contentText)
+			? (contentTextRegion ?? contentText)
 			: shell === "self"
-				? component.selfRenderContainer
-				: toolContentBox(component);
+				? selfRenderContainer
+				: box;
 	const children = toolChildren(component);
 	if (!target || !children) return;
-	const candidates = new Set(
-		[
-			component.contentText,
-			// Replay mounts the native mouse region when the tool has no definition yet.
-			component.contentTextRegion,
-			toolContentBox(component),
-			component.selfRenderContainer,
-		].filter(Boolean),
-	);
-	const indexes = children
-		.map((child: any, index: number) => (candidates.has(child) ? index : -1))
-		.filter((index: number) => index >= 0);
-	const targetIndex = indexes[0];
 	// 构造期 getRenderShell 先于 Pi 挂载 shell；此处勿挂载，否则构造器会二次添加。
-	if (targetIndex === undefined) return;
-	children[targetIndex] = target;
-	for (const index of indexes.sort((left: number, right: number) => right - left)) {
-		if (index !== targetIndex) children.splice(index, 1);
+	let replaced = false;
+	for (let i = 0; i < children.length; i++) {
+		const child = children[i];
+		if (!child) continue;
+		if (
+			child !== contentText &&
+			child !== contentTextRegion &&
+			child !== box &&
+			child !== selfRenderContainer
+		)
+			continue;
+		if (replaced) children.splice(i--, 1);
+		else {
+			children[i] = target;
+			replaced = true;
+		}
 	}
 }
 

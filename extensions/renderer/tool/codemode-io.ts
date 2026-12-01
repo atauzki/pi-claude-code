@@ -19,6 +19,17 @@ export type CodemodeCallIo = CodemodeCallOutput & { input: string };
 
 type ScriptCalls = { active: boolean; calls: Map<string, CodemodeCallIo> };
 
+function evictOne<K, V>(map: Map<K, V>, canEvict: (value: V) => boolean): void {
+	for (const [key, value] of map) {
+		if (canEvict(value)) {
+			map.delete(key);
+			return;
+		}
+	}
+	const first = map.keys().next();
+	if (!first.done) map.delete(first.value);
+}
+
 function outputPreview(result: ToolExecutionEndEvent["result"], bash: string | undefined): string {
 	let text = bash ?? "";
 	const blocks = bash === undefined && Array.isArray(result?.content) ? result.content : [];
@@ -44,26 +55,30 @@ function outputPreview(result: ToolExecutionEndEvent["result"], bash: string | u
 }
 
 function outputHashes(result: ToolExecutionEndEvent["result"], bash: boolean): string[] {
-	const texts = Array.isArray(result?.content)
-		? result.content
-				.filter((block: any) => block?.type === "text" && typeof block.text === "string")
-				.map((block: any) => block.text)
-		: [];
-	const values: string[] = [texts.join("\n")];
+	const texts: string[] = [];
+	if (Array.isArray(result?.content)) {
+		for (const block of result.content) {
+			if (block?.type === "text" && typeof block.text === "string") texts.push(block.text);
+		}
+	}
+	const hashes = new Set<string>();
+	const addHash = (text: string): void => {
+		const hash = codemodeOutputHash(text);
+		if (hash !== undefined) hashes.add(hash);
+	};
+	addHash(texts.join("\n"));
 	const structured = result?.structuredContent;
-	if (typeof structured === "string") values.push(structured);
+	if (typeof structured === "string") addHash(structured);
 	else if (structured !== undefined) {
 		try {
 			const serialized = JSON.stringify(structured);
-			if (serialized !== undefined) values.push(serialized);
+			if (serialized !== undefined) addHash(serialized);
 		} catch {
 			// A non-serializable structured result still has its normal text preview.
 		}
 	}
-	if (bash) values.push(structured.output);
-	return [
-		...new Set(values.map(codemodeOutputHash).filter((hash): hash is string => hash !== undefined)),
-	];
+	if (bash) addHash(structured.output);
+	return [...hashes];
 }
 
 export class CodemodeIoStore {
@@ -76,8 +91,7 @@ export class CodemodeIoStore {
 			this.scripts.delete(toolCallId);
 			this.scripts.set(toolCallId, { active: true, calls: new Map() });
 			if (this.scripts.size > PARENT_LIMIT) {
-				const settled = Array.from(this.scripts).find(([, script]) => !script.active);
-				this.scripts.delete(settled?.[0] ?? this.scripts.keys().next().value!);
+				evictOne(this.scripts, (script) => !script.active);
 			}
 			return;
 		}
@@ -85,8 +99,7 @@ export class CodemodeIoStore {
 		if (!script?.active) return;
 		script.calls.set(toolCallId, { input: formatCodemodeCallInput(event.args) });
 		if (script.calls.size > CALL_LIMIT) {
-			const settled = Array.from(script.calls).find(([, call]) => call.output !== undefined);
-			script.calls.delete(settled?.[0] ?? script.calls.keys().next().value!);
+			evictOne(script.calls, (call) => call.output !== undefined);
 		}
 	}
 
