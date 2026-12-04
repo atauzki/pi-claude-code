@@ -372,7 +372,12 @@ test("toolCallSummary: arhen subagent 派生用人名，无 UUID", () => {
 	);
 	const steer = toolCallSummary("steer_subagent", { runId: "run_1", taskId: "api" });
 	assert.equal(steer.main, "Steer Subagent api");
-	assert.equal(steer.detail, "run_1");
+	assert.equal(steer.detail, " · run_1");
+	const imported = toolCallSummary("subagent_result", {
+		runId: "run_mx8qk3v1_u7u3un",
+		taskId: "compact",
+	});
+	assert.equal(imported.main + imported.detail, "Subagent Result run_mx8qk3v1_u7u3un · compact");
 	// tintinweb 兼容保留
 	assert.equal(
 		toolCallSummary("get_subagent_result", { agent_id: "abc" }).main,

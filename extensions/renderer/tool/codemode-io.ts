@@ -14,7 +14,7 @@ const CALL_LIMIT = 128;
 const OUTPUT_LIMIT = 4_096;
 const SAVED_OUTPUT_LIMIT = 65_536;
 
-export type CodemodeCallOutput = { output?: string; hashes?: string[] };
+export type CodemodeCallOutput = { output?: string; hashes?: string[]; bash?: true };
 export type CodemodeCallIo = CodemodeCallOutput & { input: string };
 
 type ScriptCalls = { active: boolean; calls: Map<string, CodemodeCallIo> };
@@ -42,7 +42,7 @@ function outputPreview(result: ToolExecutionEndEvent["result"], bash: string | u
 		}
 		if (text.length > OUTPUT_LIMIT) break;
 	}
-	if (!text.trim() && result?.structuredContent !== undefined) {
+	if (bash === undefined && !text.trim() && result?.structuredContent !== undefined) {
 		text = inspect(result.structuredContent, {
 			depth: 4,
 			maxArrayLength: 20,
@@ -116,6 +116,7 @@ export class CodemodeIoStore {
 		const bash =
 			event.toolName === "bash" ? formatBashOutput(event.result?.structuredContent) : undefined;
 		call.output = outputPreview(event.result, bash);
+		if (bash !== undefined) call.bash = true;
 		call.hashes = outputHashes(event.result, bash !== undefined);
 	}
 
@@ -127,9 +128,9 @@ export class CodemodeIoStore {
 		let remaining = SAVED_OUTPUT_LIMIT;
 		const previews: [string, CodemodeCallOutput][] = [];
 		for (const [id, call] of calls) {
-			const { output, hashes } = call;
+			const { output, hashes, bash } = call;
 			if (output === undefined) continue;
-			const entry: CodemodeCallOutput = { hashes };
+			const entry: CodemodeCallOutput = { hashes, ...(bash ? { bash } : {}) };
 			if (output.length <= remaining) {
 				entry.output = output;
 				remaining -= output.length;

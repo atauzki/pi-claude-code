@@ -1,17 +1,28 @@
-type Projection = "settled" | "value" | "stdout" | "direct" | "slice";
+type Projection = "settled" | "value" | "stdout" | "direct" | "slice" | "wrappedBash";
 export type PrintedCall = { name: string; projection: Projection };
 
 type IssuedCall = { name: string; ordinal: number };
 type Binding =
 	| { kind: "value" }
 	| { kind: "array"; length: number }
-	| { kind: "jobs"; calls: IssuedCall[] }
+	| { kind: "jobs" | "settled"; calls: IssuedCall[] }
 	| { kind: "result"; call: IssuedCall };
 
 const TEMPLATE = /`(?:[^`\\$]|\\[\s\S]|\$(?!\{)|\$\{[A-Za-z_$][\w$]*\})*`/;
 const STRING = /"(?:[^"\\\r\n]|\\[\s\S])*"|'(?:[^'\\\r\n]|\\[\s\S])*'/;
+// Tokenize the exact wrapper used by older Bash batches. The loop parser checks all references.
+const NAME = /[A-Za-z_$][\w$]*/.source;
+const RESULT_REF = `${NAME}(?:\\[${NAME}\\])?`;
+const WRAPPED_BASH = new RegExp(
+	[
+		String.raw`\x60\$\{(${NAME})\[(${NAME})\]\[0\]\}(?:\\n|\n)`,
+		String.raw`\$\{(${RESULT_REF})\.status===(?:'fulfilled'|"fulfilled")\?`,
+		String.raw`\x60\$\{(${RESULT_REF})\.value\.output\.trimEnd\(\)\}(?:\\n|\n)`,
+		String.raw`Exit \$\{(${RESULT_REF})\.value\.exit_code\}\x60:String\((${RESULT_REF})\.reason\)\}\x60`,
+	].join(""),
+);
 const TOKEN = new RegExp(
-	`\\s*(${TEMPLATE.source}|${STRING.source}|[A-Za-z_$][\\w$]*|-?\\d+(?:\\.\\d+)?|=>|===|\\?\\.|\\?\\?|[.(){}\\[\\],:;=+!?])`,
+	`\\s*(${WRAPPED_BASH.source}|${TEMPLATE.source}|${STRING.source}|${NAME}|-?\\d+(?:\\.\\d+)?|=>|===|\\?\\.|\\?\\?|\\+\\+|[.(){}\\[\\],:;=+!?<])`,
 	"y",
 );
 const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
@@ -137,10 +148,12 @@ export function printedCalls(code: unknown, count: number): PrintedCall[] | unde
 			const locals = new Set<string>();
 			if (tokens.accept("(")) {
 				tokens.expect("[");
-				tokens.list("]", () => {
-					locals.add(tokens.identifier());
-				});
-				tokens.expect(")");
+				while (tokens.peek() !== "]") {
+					// Array destructuring may skip a position, e.g. ([, command]) => ...
+					if (tokens.peek() !== ",") locals.add(tokens.identifier());
+					if (!tokens.accept(",")) break;
+				}
+				tokens.expect("]", ")");
 			} else {
 				locals.add(tokens.identifier());
 			}
@@ -150,12 +163,36 @@ export function printedCalls(code: unknown, count: number): PrintedCall[] | unde
 			return Array.from({ length: binding.length }, () => issue(name));
 		};
 		const allSettled = () => {
-			tokens.expect("await", "Promise", ".", "allSettled", "(");
+			tokens.expect("await");
+			return readSettled();
+		};
+		const readSettled = () => {
+			tokens.expect("Promise", ".", "allSettled", "(");
 			const calls = readJobs();
 			tokens.expect(")");
 			return calls;
 		};
 		const resultProjection = (name: string): Projection => {
+			if (tokens.peek(2) === "status") {
+				tokens.expect(name, ".", "status", "===");
+				if (!/^(?:"fulfilled"|'fulfilled')$/.test(tokens.take())) throw INVALID_SOURCE;
+				tokens.expect(
+					"?",
+					name,
+					".",
+					"value",
+					".",
+					"output",
+					":",
+					"String",
+					"(",
+					name,
+					".",
+					"reason",
+					")",
+				);
+				return "stdout";
+			}
 			tokens.expect(name, ".", "value");
 			const stdout = tokens.accept("?.");
 			if (stdout) tokens.expect("output");
@@ -184,8 +221,12 @@ export function printedCalls(code: unknown, count: number): PrintedCall[] | unde
 			if (bindings.has(name)) throw INVALID_SOURCE;
 			tokens.expect("=");
 			let binding: Binding;
-			if (tokens.accept("await")) binding = { kind: "result", call: issue(toolName()) };
-			else if (tokens.peek() === "[" && tokens.peek(1) === "tools") {
+			if (tokens.accept("await")) {
+				binding =
+					tokens.peek() === "Promise"
+						? { kind: "settled", calls: readSettled() }
+						: { kind: "result", call: issue(toolName()) };
+			} else if (tokens.peek() === "[" && tokens.peek(1) === "tools") {
 				binding = { kind: "jobs", calls: readJobs() };
 			} else if (tokens.peek(1) === "." && tokens.peek(2) === "map") {
 				binding = { kind: "jobs", calls: readJobs() };
@@ -230,18 +271,64 @@ export function printedCalls(code: unknown, count: number): PrintedCall[] | unde
 			}
 			const item = tokens.identifier();
 			tokens.expect("of");
-			const calls = allSettled();
+			const calls =
+				tokens.peek() === "await"
+					? allSettled()
+					: (() => {
+							const binding = bindings.get(tokens.identifier());
+							if (binding?.kind !== "settled") throw INVALID_SOURCE;
+							return binding.calls;
+						})();
 			tokens.expect(")", "text", "(");
 			const projection = resultProjection(item);
 			tokens.expect(")");
 			for (const call of calls) publish(call, projection);
 			return false;
 		};
+		const forIndexedBash = () => {
+			tokens.expect("(", "let");
+			const index = tokens.identifier();
+			tokens.expect("=", "0", ";", index, "<");
+			const batch = tokens.identifier();
+			tokens.expect(".", "length", ";", index, "++", ")");
+			const binding = bindings.get(batch);
+			if (binding?.kind !== "settled" || binding.calls.some(({ name }) => name !== "bash")) {
+				throw INVALID_SOURCE;
+			}
+			const block = tokens.accept("{");
+			let item = `${batch}[${index}]`;
+			if (block) {
+				tokens.expect("const");
+				const local = tokens.identifier();
+				if (local === batch || local === index) throw INVALID_SOURCE;
+				tokens.expect("=", batch, "[", index, "]", ";");
+				item = local;
+			}
+			tokens.expect("text", "(");
+			const template = tokens.take();
+			const wrapped = WRAPPED_BASH.exec(template);
+			if (!wrapped || wrapped[0] !== template) throw INVALID_SOURCE;
+			const [, titles, titleIndex, ...refs] = wrapped;
+			if (
+				!titles ||
+				bindings.get(titles)?.kind !== "array" ||
+				titles === index ||
+				titles === item ||
+				titleIndex !== index ||
+				refs.some((ref) => ref !== item)
+			) {
+				throw INVALID_SOURCE;
+			}
+			tokens.expect(")");
+			if (block) tokens.expect(";", "}");
+			for (const call of binding.calls) publish(call, "wrappedBash");
+			return block;
+		};
 		while (tokens.peek() !== undefined) {
 			if (tokens.accept("const")) declare();
 			else if (tokens.peek() === "text") textResult();
 			else if (tokens.accept("for")) {
-				if (forOf()) continue;
+				if (tokens.peek(1) === "let" ? forIndexedBash() : forOf()) continue;
 			} else if (tokens.accept("if")) {
 				// A conditional read is optional. It can be skipped only if the recorded count agrees.
 				tokens.expect("(", "!");

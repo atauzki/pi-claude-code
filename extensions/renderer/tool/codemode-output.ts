@@ -52,7 +52,8 @@ export function formatBashOutput(value: unknown): string | undefined {
 	if (truncated) lines.push("[output truncated]");
 	if (full_output_path) lines.push(`Full output: ${full_output_path}`);
 	if (full_output_error) lines.push(`Full output unavailable: ${full_output_error}`);
-	lines.push(output.trimEnd() || "(no output)");
+	const stdout = output.trimEnd();
+	if (stdout) lines.push(stdout);
 	return lines.join("\n");
 }
 
@@ -191,6 +192,17 @@ export function historicalCodemodeOutputs(
 			const item = items[i]!;
 			// `value?.output` prints shell stdout directly, even when it happens to be JSON.
 			if (projection === "stdout" || projection === "slice") return item;
+			if (projection === "wrappedBash") {
+				const firstBreak = item.indexOf("\n");
+				if (firstBreak === -1) return undefined;
+				const body = item.slice(firstBreak + 1);
+				const exit = /(?:^|\n)Exit (-?\d+)$/.exec(body);
+				if (!exit) return body;
+				const stdout = body.slice(0, exit.index).trimEnd();
+				return Number(exit[1]) === 0
+					? stdout
+					: [`[exit code ${exit[1]}]`, stdout].filter(Boolean).join("\n");
+			}
 			if (name !== "bash" && projection !== "settled") return formatItem(item);
 			let value: unknown;
 			try {
@@ -210,7 +222,8 @@ export function historicalCodemodeOutputs(
 			}
 			return formatValue(value, 0);
 		});
-		return outputs.map((output, callIndex) => ({
+		if (outputs.some((output) => output === undefined)) return;
+		return (outputs as string[]).map((output, callIndex) => ({
 			callIndex,
 			output: codemodeOutputPreview(output),
 			...(plan[callIndex]!.projection === "slice" ? { sliced: true } : {}),
@@ -272,13 +285,17 @@ function formatTextItems(body: string, take?: TakeOutput): string {
 		.join("\n\n");
 }
 
+export function codemodeScriptError(raw: string): RegExpMatchArray | undefined {
+	return [...raw.matchAll(/^Script error:\n/gm)].at(-1);
+}
+
 export function formatCodemodeScriptOutput(
 	raw: string,
 	failed: boolean,
 	take?: TakeOutput,
 ): string {
 	if (raw.length > PARSE_CHARS) return `${sanitizeToolResultText(raw, PREVIEW_CHARS).trimEnd()}…`;
-	const error = failed ? [...raw.matchAll(/^Script error:\n/gm)].at(-1) : undefined;
+	const error = failed ? codemodeScriptError(raw) : undefined;
 	const output = error ? raw.slice(0, error.index).trimEnd() : raw;
 	// Match the first opener even without a closer, so malformed output is scanned only once.
 	const log = /^<console_output>\n(?:([\s\S]*?)^<\/console_output>$)?/m.exec(output);

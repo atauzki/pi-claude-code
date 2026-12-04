@@ -78,7 +78,7 @@ test("脚本输出：bash 结果还原命令正文和退出信息，JSON 不进�
 		"[exit code 2]\n[output truncated]\nFull output: /tmp/command-output.txt\nfirst line\nsecond line";
 	assert.equal(codemodeOutputText(output), body);
 	assert.equal(codemodeOutputLineCount(output), 5);
-	assert.ok(codemodeExpandedBody(output).endsWith(`Script output:\n${body}`));
+	assert.equal(codemodeExpandedBody({ ...output, details: { calls: [] } }), body);
 });
 
 test("脚本输出：解析 Pi 合并后的编号文本与 console，保留普通文本和脚本错误", () => {
@@ -221,10 +221,10 @@ test("脚本输出：乱序返回的子调用按 ID 归位，恢复会话后仍�
 		restored,
 		/Input: command: echo alpha\n {2}Output: alpha[\s\S]*Input: command: echo beta\n {2}Output: beta/,
 	);
-	assert.equal(restored.split("Script output:\n")[1], "-\n  summary: keep me");
+	assert.doesNotMatch(restored, /Script output:|summary: keep me/);
 });
 
-test("展开卡片在实时与回放中保留与子调用摘要不同的脚本输出", () => {
+test("展开卡片在实时与回放中只显示子调用输出", () => {
 	const id = "c/1";
 	const json = '{"ids":[101,102,103]}';
 	const hash = codemodeOutputHash(json)!;
@@ -247,14 +247,12 @@ test("展开卡片在实时与回放中保留与子调用摘要不同的脚本�
 			code,
 		);
 		assert.equal(saved, live);
-		assert.match(
-			live,
-			/Output: 查到 3 项\n\nScript output:\nids:\n {2}- 101\n {2}- 102\n {2}- 103/,
-		);
+		assert.match(live, /Output: 查到 3 项$/);
+		assert.doesNotMatch(live, /Script output:|ids:/);
 	}
 });
 
-test("单凭 stdout 的哈希不能移除脚本自己的标题", () => {
+test("匹配子调用输出时，脚本标题不混入正文", () => {
 	const id = "c/1";
 	const captured = {
 		input: "command: echo abc",
@@ -277,10 +275,11 @@ test("单凭 stdout 的哈希不能移除脚本自己的标题", () => {
 		details: { ...original.details, ccstyleCallOutputs: { [id]: captured } },
 	});
 	assert.equal(live, saved);
-	assert.equal(live.split("Script output:\n")[1], "--- Expected value ---\nabc");
+	assert.match(live, /Output: abc$/);
+	assert.doesNotMatch(live, /Expected value|Script output:/);
 });
 
-test("脚本打印切片时保留子调用截断提示和独立脚本输出", () => {
+test("脚本打印切片时保留子调用截断提示", () => {
 	const full = "x".repeat(9_000);
 	const captured = {
 		input: "path: long",
@@ -307,15 +306,12 @@ test("脚本打印切片时保留子调用截断提示和独立脚本输出", ()
 		code,
 	);
 	assert.equal(live, saved);
-	assert.match(live.split("\n\nScript output:")[0]!, /… \(output truncated\)$/);
-	assert.equal(live.split("Script output:\n")[1], slice);
-	assert.equal(
-		codemodeExpandedBody(original, undefined, false, code).split("Script output:\n")[1],
-		slice,
-	);
+	assert.match(live, /… \(output truncated\)$/);
+	assert.doesNotMatch(live, /Script output:/);
+	assert.match(codemodeExpandedBody(original, undefined, false, code), /output unavailable/);
 });
 
-test("命令标题相同仅归并相同正文，另行打印的统计保持原位", () => {
+test("命令标题相同时也不以脚本打印的统计覆盖正文", () => {
 	const script = "Command: echo abc\nabc\nCommand: echo abc\ncharacters: 3";
 	const body = codemodeExpandedBody(
 		result(
@@ -329,10 +325,11 @@ test("命令标题相同仅归并相同正文，另行打印的统计保持原�
 		),
 		new Map([["c/1", { input: "echo abc", output: "abc" }]]),
 	);
-	assert.match(body, /Output: abc\n\nScript output:\nCommand: echo abc\ncharacters: 3$/);
+	assert.match(body, /Output: abc$/);
+	assert.doesNotMatch(body, /Script output:|characters: 3/);
 });
 
-test("脚本输出：旧记录有明确命令标题时可归位，其余文字保持原位", () => {
+test("脚本输出：旧记录有明确命令标题时恢复对应输出", () => {
 	const body = codemodeExpandedBody(
 		result(
 			{
@@ -351,7 +348,7 @@ test("脚本输出：旧记录有明确命令标题时可归位，其余文字�
 		body,
 		/Input: command: echo alpha\n {2}Output: alpha[\s\S]*Input: command: echo beta\n {2}Output: beta/,
 	);
-	assert.equal(body.split("Script output:\n")[1], "script note");
+	assert.doesNotMatch(body, /Script output:|script note/);
 });
 
 test("脚本输出：按源码确认顺序后才拆分旧版 Bash fulfilled 批次", () => {
@@ -396,7 +393,8 @@ test("脚本输出：按源码确认顺序后才拆分旧版 Bash fulfilled 批�
 		false,
 		code.replace("r.forEach", "r.reverse().forEach"),
 	);
-	assert.match(reordered, /Output: \(output unavailable\)[\s\S]*Script output:/);
+	assert.match(reordered, /Output: \(output unavailable\)/);
+	assert.doesNotMatch(reordered, /Script output:|first stdout|second stdout/);
 	const mismatchedIds = result({ content: recorded.content }, [...calls].reverse());
 	assert.match(codemodeExpandedBody(mismatchedIds, undefined, false, code), /output unavailable/);
 });
@@ -433,7 +431,7 @@ test("脚本输出：旧记录恢复串行工具与命令数组打印的 stdout"
 			false,
 			code.replace("cmds.map", "cmds.reverse().map"),
 		),
-		/Script output:/,
+		/output unavailable/,
 	);
 });
 
@@ -488,6 +486,142 @@ for (const r of await Promise.allSettled(jobs)) text(r.value ?? String(r.reason)
 		),
 		undefined,
 	);
+});
+
+test("历史 Bash：恢复先等待再按顺序打印的 stdout，包括空输出", () => {
+	const code = `const rs = await Promise.allSettled([tools.bash({command:"first"}), tools.bash({command:"second"})]); for (const r of rs) text(r.status==='fulfilled'?r.value.output:String(r.reason));`;
+	const entry = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{ type: "text", text: "==> text 1/2 <==\n==> text 2/2 <==\nsecond stdout" },
+			],
+		},
+		[
+			call({ name: "bash", args: '{"command":"first"}' }),
+			call({ id: "c/2", name: "bash", args: '{"command":"second"}' }),
+		],
+	);
+	const body = codemodeExpandedBody(entry, undefined, false, code);
+	assert.match(body, /Input: command: first\n\n✓ bash/);
+	assert.match(body, /second\n {2}Output: second stdout/);
+	assert.doesNotMatch(body, /output unavailable|Script output:/);
+	assert.equal(printedCalls(code.replace("of rs)", "of rs.reverse())"), 2), undefined);
+});
+
+test("历史 Bash：按索引恢复带标题和退出码的批次", () => {
+	const code = `const checks = [['first title', 'printf alpha'], ['second title', 'exit 2']];
+const rs = await Promise.allSettled(checks.map(([,command])=>tools.bash({command})));
+for(let i=0;i<rs.length;i++){const r=rs[i];text(\`\${checks[i][0]}\\n\${r.status==='fulfilled'?\`\${r.value.output.trimEnd()}\\nExit \${r.value.exit_code}\`:String(r.reason)}\`);}`;
+	const recorded = result(
+		{
+			content: [
+				{ type: "text", text: HEADER },
+				{
+					type: "text",
+					text: "==> text 1/2 <==\nfirst title\nalpha\nExit 0\n==> text 2/2 <==\nsecond title\n\nExit 2",
+				},
+			],
+		},
+		[
+			call({ name: "bash", args: '{"command":"printf alpha"}' }),
+			call({ id: "c/2", name: "bash", args: '{"command":"exit 2"}' }),
+		],
+	);
+	const body = codemodeExpandedBody(recorded, undefined, false, code);
+	assert.match(body, /Input: command: printf alpha\n {2}Output: alpha/);
+	assert.match(body, /Input: command: exit 2\n {2}Output: \[exit code 2\]/);
+	assert.doesNotMatch(body, /title|output unavailable|no output/);
+	assert.equal(printedCalls(code.replace("r=rs[i]", "r=rs[0]"), 2), undefined);
+	assert.equal(printedCalls(code.replace("i<rs.length", "i<checks.length"), 2), undefined);
+});
+
+test("实时 Bash 空 stdout 持久化为空，回放时不会渲染结构化对象", () => {
+	const store = new CodemodeIoStore();
+	const parent = { toolName: "codemode", toolCallId: "c" };
+	const child = { toolName: "bash", toolCallId: "c/1", parentToolCallId: "c" };
+	store.start({ ...parent, type: "tool_execution_start", args: {} });
+	store.start({ ...child, type: "tool_execution_start", args: { command: "true" } });
+	store.end({
+		...child,
+		type: "tool_execution_end",
+		isError: false,
+		result: {
+			content: [{ type: "text", text: "(no output)" }],
+			structuredContent: { output: "", truncated: false, exit_code: 0, wall_time_seconds: 0 },
+		},
+	});
+	const entry = result({ content: [{ type: "text", text: HEADER }] }, [
+		call({ name: "bash", args: '{"command":"true"}' }),
+	]);
+	const persisted = store.save({
+		...parent,
+		type: "tool_result",
+		input: {},
+		content: [{ type: "text", text: HEADER }],
+		details: entry.details,
+		isError: false,
+	});
+	assert.ok(persisted);
+	const live = codemodeExpandedBody(entry, store.getCalls(parent.toolCallId));
+	assert.match(live, /Input: command: true$/);
+	assert.equal(codemodeExpandedBody({ ...entry, ...persisted }), live);
+});
+
+test("Bash 空 stdout 的历史预览不产生占位，保留非零退出码和新版真实正文", () => {
+	const calls = [
+		call({ name: "bash", args: '{"command":"true"}' }),
+		call({ id: "c/2", name: "bash", args: '{"command":"exit 2"}' }),
+		call({ id: "c/3", name: "bash", args: '{"command":"printf literal"}' }),
+	];
+	const body = codemodeExpandedBody(
+		result({
+			content: [
+				{ type: "text", text: HEADER },
+				{ type: "text", text: "declare const tools: Definition;" },
+			],
+			details: {
+				calls,
+				ccstyleCallOutputs: {
+					"c/1": { output: "(no output)" },
+					"c/2": { output: "[exit code 2]\n(no output)" },
+					"c/3": { output: "(no output)", bash: true },
+				},
+			},
+		}),
+	);
+	assert.match(body, /Input: command: true\n\n✓ bash/);
+	assert.match(body, /Input: command: exit 2\n {2}Output: \[exit code 2\]\n\n✓ bash/);
+	assert.match(body, /Input: command: printf literal\n {2}Output: \(no output\)$/);
+	assert.doesNotMatch(body, /declare const tools|Script output:|output unavailable/);
+});
+
+test("历史输出：兼容旧预览和来源哈希，保留冲突标记", () => {
+	const calls = [call({ name: "bash" }), call({ id: "c/2", name: "bash" })];
+	const hash = codemodeOutputHash("second stdout")!;
+	const entry = result({
+		content: [
+			{ type: "text", text: HEADER },
+			{ type: "text", text: "second stdout" },
+		],
+		details: {
+			calls,
+			ccstyleChildPreviews: { "c/1": { output: "first stdout" } },
+			ccstyleOutputSources: { [hash]: "c/2" },
+		},
+	});
+	assert.match(codemodeExpandedBody(entry), /Output: first stdout[\s\S]*Output: second stdout/);
+	const ambiguous = {
+		...entry,
+		details: {
+			...entry.details,
+			ccstyleOutputSources: { [hash]: null },
+			ccstyleCallOutputs: { "c/2": { hashes: [hash] } },
+		},
+	};
+	const ambiguousBody = codemodeExpandedBody(ambiguous);
+	assert.match(ambiguousBody, /Output: \(output unavailable\)/);
+	assert.doesNotMatch(ambiguousBody, /Script output:|second stdout/);
 });
 
 test("重载工具卡：先构建的原生工具切换到配对后的展开视图", () => {
@@ -710,11 +844,11 @@ test("汇总片段：宽度不够时从尾部丢，不断词", () => {
 	assert.equal(lines.at(-1), " └ 2 calls · 1 failed · click to show more");
 });
 
-test("展开正文：历史记录显示输入字段和已保存的错误，脚本输出单独列出", () => {
+test("展开正文：历史记录显示输入字段、已保存的错误及脚本失败", () => {
 	const body = codemodeExpandedBody({
 		content: [
-			{ type: "text", text: HEADER },
-			{ type: "text", text: "--- grep ---\nnames.ts" },
+			{ type: "text", text: HEADER.replace("completed", "failed") },
+			{ type: "text", text: "declare const tools: unknown;\n\nScript error:\nscript boom" },
 		],
 		details: {
 			calls: [
@@ -749,9 +883,8 @@ test("展开正文：历史记录显示输入字段和已保存的错误，脚�
 			"    boom",
 			"    bang",
 			"",
-			"Script output:",
-			"--- grep ---",
-			"names.ts",
+			"Script error:",
+			"script boom",
 			"",
 			"Full output: C:\\tmp\\out.txt",
 		].join("\n"),
@@ -776,16 +909,12 @@ test("历史推断的失败正文只在保存、实时和 call.error 都缺失�
 			false,
 			code,
 		);
-	const errorSection = (body: string) => body.split("\n\nScript output:")[0]!;
 	assert.match(replay(), /status: rejected/);
-	assert.match(errorSection(replay("call failed")), /Error: call failed$/);
-	assert.match(errorSection(replay("call failed", "saved failure")), /Error: saved failure$/);
+	assert.match(replay("call failed"), /Error: call failed$/);
+	assert.match(replay("call failed", "saved failure"), /Error: saved failure$/);
+	assert.match(replay("call failed", "saved failure", "live failure"), /Error: live failure$/);
 	assert.match(
-		errorSection(replay("call failed", "saved failure", "live failure")),
-		/Error: live failure$/,
-	);
-	assert.match(
-		errorSection(replay("call failed", "saved failure\n… (output truncated)")),
+		replay("call failed", "saved failure\n… (output truncated)"),
 		/saved failure\n +… \(output truncated\)$/,
 	);
 });

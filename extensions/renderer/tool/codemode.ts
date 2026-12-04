@@ -20,9 +20,9 @@ import type { CodemodeCallIo } from "./codemode-io.ts";
 import {
 	codemodeOutputHash,
 	codemodeOutputPreview,
+	codemodeScriptError,
 	formatCodemodeScriptOutput,
 	historicalCodemodeOutputs,
-	PREVIEW_CHARS,
 } from "./codemode-output.ts";
 import { readCodemodeSpill } from "./codemode-spill.ts";
 import { mcpToolTitle } from "./mcp-title.ts";
@@ -371,7 +371,7 @@ function commandFromHeading(heading: string): string {
 		.trim();
 }
 
-/** 展开态按调用显示参数与结果，剩余的脚本输出单独列在最后。 */
+/** 展开态按调用显示输入和输出，脚本失败信息独立保留。 */
 export function codemodeExpandedBody(
 	result: any,
 	ioByCallId?: ReadonlyMap<string, CodemodeCallIo>,
@@ -390,6 +390,7 @@ export function codemodeExpandedBody(
 	const outputs = new Map<string, string>();
 	const hashes = new Map<string, string | null>();
 	const commands = new Map<string, string | null>();
+	const ids = new Set<string>();
 	const errors: string[] = [];
 	for (let i = 0; i < calls.length; i++) {
 		const call = calls[i];
@@ -398,10 +399,19 @@ export function codemodeExpandedBody(
 		errors[i] = error;
 		if (typeof call?.id !== "string" || call.id.endsWith("/?")) continue;
 		const id = call.id;
+		ids.add(id);
 		const saved = result?.details?.ccstyleCallOutputs?.[id];
+		const legacy = result?.details?.ccstyleChildPreviews?.[id];
 		const io = ioByCallId?.get(id);
-		const captured = io?.output ?? saved?.output;
-		const visible = call.status === "error" && error ? captured || error : captured;
+		const captured = io?.output ?? saved?.output ?? legacy?.output;
+		// Older previews add this placeholder to a Bash result with empty stdout.
+		const normalized =
+			call.name === "bash" && !io?.bash && !saved?.bash && typeof captured === "string"
+				? captured.replace(/^(\[exit code -?\d+\]\n)?\(no output\)$/, (_, exit = "") =>
+						exit.trimEnd(),
+					)
+				: captured;
+		const visible = call.status === "error" && error ? normalized || error : normalized;
 		if (typeof visible === "string") outputs.set(id, visible);
 		const fingerprints = io?.hashes ?? saved?.hashes;
 		if (Array.isArray(fingerprints)) {
@@ -422,6 +432,13 @@ export function codemodeExpandedBody(
 			}
 		}
 	}
+	const legacySources = result?.details?.ccstyleOutputSources;
+	if (legacySources && typeof legacySources === "object") {
+		for (const [hash, id] of Object.entries(legacySources)) {
+			if (id === null) hashes.set(hash, null);
+			else if (typeof id === "string" && ids.has(id)) rememberOwner(hashes, hash, id);
+		}
+	}
 	// A match identifies a child; consume the printed item only if that child shows it.
 	const showOnChild = (id: string, printed: string, canExtend: boolean): boolean => {
 		const visible = outputs.get(id);
@@ -435,6 +452,9 @@ export function codemodeExpandedBody(
 		outputs.set(id, printed);
 		return true;
 	};
+	const content = Array.isArray(result?.content) ? result.content : [];
+	const { header, raw } = scriptOutputPayload(content);
+	const failed = header?.startsWith("Script failed");
 	const firstId = calls[0]?.id;
 	const parentId =
 		typeof firstId === "string" && firstId.endsWith("/1") ? firstId.slice(0, -2) : undefined;
@@ -447,62 +467,51 @@ export function codemodeExpandedBody(
 			(call, i) =>
 				(call?.status === "ok" || call?.status === "error") && call.id === `${parentId}/${i + 1}`,
 		) &&
-		Array.isArray(result?.content)
+		header?.startsWith("Script completed")
 	) {
-		const { header, raw } = scriptOutputPayload(result.content);
-		if (header?.startsWith("Script completed")) {
-			const source = raw.startsWith("Warning: truncated output (")
-				? readCodemodeSpill(raw, result?.details?.fullOutputPath)
-				: raw;
-			if (source !== undefined) {
-				ordered = historicalCodemodeOutputs(
-					source,
-					code,
-					calls.map((call) => {
-						const args = typeof call.id === "string" ? savedArgs.get(call.id) : undefined;
-						const subject =
-							args &&
-							typeof args === "object" &&
-							"subject" in args &&
-							typeof args.subject === "string"
-								? args.subject
-								: undefined;
-						return { name: call.name, subject };
-					}),
-				);
-			}
+		const source = raw.startsWith("Warning: truncated output (")
+			? readCodemodeSpill(raw, result?.details?.fullOutputPath)
+			: raw;
+		if (source !== undefined) {
+			ordered = historicalCodemodeOutputs(
+				source,
+				code,
+				calls.map((call) => {
+					const args = typeof call.id === "string" ? savedArgs.get(call.id) : undefined;
+					const subject =
+						args &&
+						typeof args === "object" &&
+						"subject" in args &&
+						typeof args.subject === "string"
+							? args.subject
+							: undefined;
+					return { name: call.name, subject };
+				}),
+			);
 		}
 	}
-	let output: string;
 	if (ordered) {
-		const joined = ordered
-			.filter(({ callIndex, output, sliced }) => {
-				const id = calls[callIndex]!.id as string;
-				// A slice may be the whole value. Only a complete result fingerprint proves that.
-				if (
-					sliced &&
-					outputs.get(id) !== output &&
-					hashes.get(codemodeOutputHash(output) ?? "") !== id
-				)
-					return true;
-				return !showOnChild(id, output, true);
-			})
-			.map(({ output }) => output)
-			.join("\n\n");
-		output = joined.length > PREVIEW_CHARS ? codemodeOutputPreview(joined) : joined.trimEnd();
-	} else {
-		output = codemodeOutputText(
-			result,
-			hashes.size || commands.size
-				? (source, display, heading) => {
-						const hash = hashes.size ? codemodeOutputHash(source) : undefined;
-						const exactId = hash ? hashes.get(hash) : undefined;
-						const id = heading ? commands.get(commandFromHeading(heading)) : exactId;
-						if (!id || (exactId && exactId !== id)) return false;
-						return showOnChild(id, codemodeOutputPreview(display), exactId === id);
-					}
-				: undefined,
-		);
+		for (const { callIndex, output, sliced } of ordered) {
+			const id = calls[callIndex]!.id as string;
+			// A slice may be the whole value. Only a complete result fingerprint proves that.
+			if (
+				sliced &&
+				outputs.get(id) !== output &&
+				hashes.get(codemodeOutputHash(output) ?? "") !== id
+			)
+				continue;
+			showOnChild(id, output, true);
+		}
+	} else if (hashes.size || commands.size) {
+		codemodeOutputText(result, (source, display, heading) => {
+			const hash = hashes.size ? codemodeOutputHash(source) : undefined;
+			const exactId = hash ? hashes.get(hash) : undefined;
+			const id = heading ? commands.get(commandFromHeading(heading)) : exactId;
+			if (!id || (heading && hash && hashes.get(hash) === null) || (exactId && exactId !== id)) {
+				return false;
+			}
+			return showOnChild(id, codemodeOutputPreview(display), exactId === id);
+		});
 	}
 	const parts = calls.map((call, i) => {
 		const name = oneLine(String(call?.name ?? "tool"));
@@ -517,20 +526,24 @@ export function codemodeExpandedBody(
 			(args === undefined ? fallbackCallInput(call?.args) : formatCodemodeCallInput(args));
 		const captured = outputs.get(id);
 		const output =
-			captured ||
-			errors[i] ||
-			(captured === ""
-				? "(empty)"
-				: running && (!status || status === "running")
-					? "Running…"
-					: "(output unavailable)");
-		return [
+			captured ??
+			(errors[i] ||
+				(running && (!status || status === "running") ? "Running…" : "(output unavailable)"));
+		const lines = [
 			[icon, name, ...callMeta(call)].join(" "),
 			callSection("Input", input || "(empty)"),
-			callSection(status === "error" ? "Error" : "Output", output),
-		].join("\n");
+		];
+		if (output) lines.push(callSection(status === "error" ? "Error" : "Output", output));
+		return lines.join("\n");
 	});
-	if (output) parts.push(calls.length ? `Script output:\n${output}` : output);
+	const scriptError = failed ? codemodeScriptError(raw) : undefined;
+	const scriptBody =
+		calls.length === 0
+			? codemodeOutputText(result)
+			: scriptError
+				? codemodeOutputPreview(raw.slice(scriptError.index))
+				: "";
+	if (scriptBody) parts.push(scriptBody);
 	const full = result?.details?.fullOutputPath;
 	if (typeof full === "string" && full.trim()) {
 		parts.push(`Full output: ${sanitizeToolResultText(full.trim())}`);

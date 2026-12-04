@@ -95,7 +95,7 @@ function agentIdSummary(
 	}
 	return {
 		main: `${title} ${clip(first)}`,
-		detail: second && second !== first ? clip(second) : "",
+		detail: second && second !== first ? ` · ${clip(second)}` : "",
 	};
 }
 
